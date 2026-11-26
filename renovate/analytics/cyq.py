@@ -65,7 +65,7 @@ TIMEFRAME_SPECS: tuple[TimeframeSpec, ...] = (
     ),
 )
 
-_NUM_BINS = 120
+_NUM_BINS = 160
 _HISTORY_SCRUB_BARS = 180
 
 
@@ -74,8 +74,14 @@ def _triangular_deposit(
     low: float,
     high: float,
     apex: float,
+    bin_widths: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Distribute one day's traded volume across `price_grid` via triangular PDF."""
+    """Distribute one day's traded volume across `price_grid` via triangular PDF.
+
+    When `bin_widths` is provided (for non-uniform log-spaced grids), each grid
+    point's density is weighted by its local Δp so discrete integration over
+    price remains unbiased across wide daily bars.
+    """
     weights = np.zeros_like(price_grid, dtype=np.float64)
     if high <= low or (high - low) < 1e-6:
         idx = int(np.argmin(np.abs(price_grid - apex)))
@@ -99,6 +105,8 @@ def _triangular_deposit(
         (high - prices) / right_span,
     )
     tri = np.maximum(tri, 0.05)
+    if bin_widths is not None:
+        tri = tri * bin_widths[mask]
     weights[mask] = tri
     total = float(weights.sum())
     if total > 0:
@@ -337,10 +345,12 @@ def compute_cyq_for_timeframe(
     if high_max <= low_min:
         high_max = low_min * 1.05 + 0.01
 
-    pad = (high_max - low_min) * 0.03
-    grid_lo = max(0.01, low_min - pad)
-    grid_hi = high_max + pad
-    price_grid = np.linspace(grid_lo, grid_hi, _NUM_BINS)
+    # Log-spaced (constant percentage step) grid with multiplicative padding so
+    # severe crash stocks (e.g. 100 -> 8 yuan) retain fine resolution near current price.
+    grid_lo = max(0.01, low_min * 0.97)
+    grid_hi = max(grid_lo * 1.02, high_max * 1.03)
+    price_grid = np.geomspace(grid_lo, grid_hi, _NUM_BINS)
+    bin_widths = np.gradient(price_grid)
 
     # Pre-extract per-bar turnover & triangular deposits for clean, fast loops
     raw_turns = np.array(
@@ -361,7 +371,7 @@ def compute_cyq_for_timeframe(
             apex = (
                 float(row["open"]) + float(row["high"]) + float(row["low"]) + 2.0 * float(row["close"])
             ) / 5.0
-            day_dist = _triangular_deposit(price_grid, float(row["low"]), float(row["high"]), apex)
+            day_dist = _triangular_deposit(price_grid, float(row["low"]), float(row["high"]), apex, bin_widths=bin_widths)
             tr = float(eff_turns[i])
             dist = dist * (1.0 - tr) + day_dist * tr
 
@@ -394,7 +404,7 @@ def compute_cyq_for_timeframe(
                 apex = (
                     float(row["open"]) + float(row["high"]) + float(row["low"]) + 2.0 * float(row["close"])
                 ) / 5.0
-                day_dists.append(_triangular_deposit(price_grid, float(row["low"]), float(row["high"]), apex))
+                day_dists.append(_triangular_deposit(price_grid, float(row["low"]), float(row["high"]), apex, bin_widths=bin_widths))
 
         # Suffix survival products for exact windowed sum
         for i in range(n):

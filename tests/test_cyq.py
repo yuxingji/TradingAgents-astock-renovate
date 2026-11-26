@@ -130,3 +130,23 @@ def test_cyq_mid_grid_covers_full_history_no_edge_pileup_after_rerating():
     recent_90_high = float(df.tail(90)["high"].max())
     assert recent_90_low <= short.latest.avg_cost <= recent_90_high
     assert short.latest.bins[0] < 10.0
+
+
+def test_cyq_log_grid_preserves_resolution_on_crashed_stock():
+    # Regression (Round 3): 10 -> 100 bubble, top churn, then crash to ~8 yuan.
+    # Log-spaced geomspace grid must keep >= 10 bins within ±15% of current ~8 yuan
+    # price and prevent quantile collapse (p5 < p15).
+    rng = np.random.default_rng(7)
+    rally = list(np.linspace(10.0, 100.0, 150))
+    top_churn = list(100.0 + rng.uniform(-3.0, 3.0, size=100))
+    crash = list(np.geomspace(100.0, 8.0, 200))
+    bottom_base = list(8.0 + rng.uniform(-0.5, 0.5, size=120))
+    df = _make_ohlcv(rally + top_churn + crash + bottom_base, turnover_pct=2.0, spread=0.02)
+
+    mid = compute_cyq_for_timeframe(df, TIMEFRAME_SPECS[1])
+    curr_close = mid.latest.close
+    bins_in_band = [p for p in mid.price_grid if curr_close * 0.85 <= p <= curr_close * 1.15]
+
+    assert len(bins_in_band) >= 10
+    assert mid.latest.p5 < mid.latest.p15
+    assert 99.0 <= sum(mid.latest.bins) <= 101.0
