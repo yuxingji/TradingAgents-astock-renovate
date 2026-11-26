@@ -259,7 +259,7 @@ function renderDualCharts() {
   const yMax = Number((rawMax + yPad).toFixed(2));
 
   // Identical pixel top/bottom margins for main K-line grid and right-hand CYQ value axis
-  const MAIN_GRID_TOP = 38;
+  const MAIN_GRID_TOP = 52;
   const MAIN_GRID_BOTTOM = 132;
 
   if (!state.klineChart) state.klineChart = echarts.init($("kline-chart"));
@@ -412,34 +412,44 @@ function renderDualCharts() {
     $("hud-trap").textContent = snap.upper_trap_ratio.toFixed(1) + "%";
     $("hud-est-tag").classList.toggle("hidden", !tfData.turnover_estimated);
 
-    // Filter bins inside [yMin, yMax] and render on exact value Y-axis ([pct, price])
+    // Build true HORIZONTAL bar slices [pct, price, prevPrice, nextPrice] inside [yMin, yMax]
+    // Using ECharts `custom` rect series guarantees bars always grow left-to-right from x=0
+    // (ECharts `bar` with dual `value` axes defaults to vertical bars from y=0!).
     const barData = [];
+    let maxBinPct = 1;
     for (let idx = 0; idx < priceGrid.length; idx++) {
       const p = priceGrid[idx];
       if (p < yMin || p > yMax) continue;
+      const pct = snap.bins[idx];
+      if (pct > maxBinPct) maxBinPct = pct;
+      const prevP = idx > 0 ? priceGrid[idx - 1] : p - (priceGrid[1] - priceGrid[0]);
+      const nextP = idx < priceGrid.length - 1 ? priceGrid[idx + 1] : p + (priceGrid[idx] - priceGrid[idx - 1]);
+      const isProfit = p <= snap.close;
       barData.push({
-        value: [snap.bins[idx], p],
-        itemStyle: { color: p <= snap.close ? colors.profitBar : colors.trapBar },
+        value: [pct, p, prevP, nextP],
+        itemStyle: {
+          color: isProfit ? colors.profitBar : colors.trapBar,
+        },
       });
     }
 
     const cyqMarks = [
       {
         yAxis: snap.close,
-        lineStyle: { color: colors.text, type: "solid", width: 1.5 },
-        label: { formatter: `现价 ${snap.close}`, color: colors.text, position: "insideEndTop", fontSize: 11 },
+        lineStyle: { color: colors.text, type: "solid", width: 1.6 },
+        label: { formatter: `现价 ${snap.close}`, color: colors.text, position: "insideEndTop", fontSize: 11, fontWeight: 700 },
       },
       {
         yAxis: snap.avg_cost,
         lineStyle: { color: colors.avgLine, type: "dashed", width: 1.6 },
-        label: { formatter: `均价 ${snap.avg_cost}`, color: colors.avgLine, position: "insideStartBottom", fontSize: 11 },
+        label: { formatter: `均价 ${snap.avg_cost}`, color: colors.avgLine, position: "insideEndBottom", fontSize: 11, fontWeight: 700 },
       },
     ];
     if (userCost && userCost >= yMin && userCost <= yMax) {
       cyqMarks.push({
         yAxis: userCost,
         lineStyle: { color: colors.costLine, type: "solid", width: 2 },
-        label: { formatter: `成本 ${userCost}`, color: colors.costLine, position: "insideEndBottom", fontSize: 11 },
+        label: { formatter: `我的成本 ${userCost}`, color: colors.costLine, position: "insideStartTop", fontSize: 11, fontWeight: 700 },
       });
     }
 
@@ -449,41 +459,66 @@ function renderDualCharts() {
         backgroundColor: "transparent",
         title: {
           text: `${tfData.label} 筹码峰`,
-          subtext: `获利 ${snap.profit_ratio}% · 套牢 ${(100 - snap.profit_ratio).toFixed(1)}%`,
+          subtext: `红=获利盘 ${snap.profit_ratio}% · 蓝=套牢盘 ${(100 - snap.profit_ratio).toFixed(1)}%`,
           left: 8,
-          top: 0,
+          top: 2,
+          itemGap: 4,
           textStyle: { color: colors.text, fontSize: 12, fontWeight: 800 },
           subtextStyle: { color: colors.muted, fontSize: 11 },
         },
-        grid: { left: 48, right: 14, top: MAIN_GRID_TOP, bottom: MAIN_GRID_BOTTOM },
+        grid: { left: 52, right: 16, top: MAIN_GRID_TOP, bottom: MAIN_GRID_BOTTOM },
         tooltip: {
           trigger: "item",
           backgroundColor: colors.tooltipBg,
+          borderColor: colors.grid,
           textStyle: { color: colors.text, fontSize: 12 },
           formatter: (p) => {
             if (!p || !Array.isArray(p.value)) return "";
             const [pct, price] = p.value;
-            const kind = price <= snap.close ? "获利盘" : "套牢盘";
-            return `价位 <b>${Number(price).toFixed(2)}</b> 元<br/>筹码占比：<b>${Number(pct).toFixed(2)}%</b>（${kind}）`;
+            const kind = price <= snap.close ? "获利盘（下方盈利）" : "套牢盘（上方阻力）";
+            return `价位 <b>${Number(price).toFixed(2)}</b> 元<br/>该价位筹码占比：<b>${Number(pct).toFixed(2)}%</b><br/>性质：${kind}`;
           },
         },
         xAxis: {
           type: "value",
+          min: 0,
+          max: Number((maxBinPct * 1.15).toFixed(2)),
+          splitNumber: 3,
           splitLine: { lineStyle: { color: colors.grid } },
-          axisLabel: { color: colors.muted, fontSize: 10, formatter: "{value}%" },
+          axisLabel: { color: colors.muted, fontSize: 10, formatter: (v) => `${Number(v).toFixed(1)}%` },
         },
         yAxis: {
           type: "value",
           min: yMin,
           max: yMax,
           splitLine: { lineStyle: { color: colors.grid } },
-          axisLabel: { color: colors.muted, fontSize: 10 },
+          axisLabel: { color: colors.muted, fontSize: 10, showMinLabel: false, showMaxLabel: false },
           axisLine: { lineStyle: { color: colors.grid } },
         },
         series: [
           {
-            type: "bar",
-            barWidth: 3,
+            name: "筹码峰",
+            type: "custom",
+            clip: true,
+            renderItem: (params, api) => {
+              const pct = api.value(0);
+              const price = api.value(1);
+              const prevP = api.value(2);
+              const nextP = api.value(3);
+              const start = api.coord([0, price]);
+              const end = api.coord([pct, price]);
+              const yTop = api.coord([0, (price + nextP) / 2])[1];
+              const yBot = api.coord([0, (price + prevP) / 2])[1];
+              const rawH = Math.abs(yBot - yTop);
+              const height = Math.max(1.8, rawH - 0.6);
+              const y = Math.min(yTop, yBot) + (rawH - height) / 2;
+              const width = Math.max(0, end[0] - start[0]);
+              return {
+                type: "rect",
+                shape: { x: start[0], y, width, height },
+                style: api.style(),
+              };
+            },
             data: barData,
             markLine: { symbol: "none", silent: true, data: cyqMarks },
           },
