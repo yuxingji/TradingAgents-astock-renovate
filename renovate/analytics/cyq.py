@@ -65,7 +65,7 @@ TIMEFRAME_SPECS: tuple[TimeframeSpec, ...] = (
     ),
 )
 
-_NUM_BINS = 80
+_NUM_BINS = 120
 _HISTORY_SCRUB_BARS = 180
 
 
@@ -319,8 +319,19 @@ def compute_cyq_for_timeframe(
 
     full = df.reset_index(drop=True)
     n = len(full)
-    # Build price grid covering the relevant display/history window
-    grid_source = full.tail(spec.window_bars) if spec.trailing_only else full.tail(max(spec.window_bars, _HISTORY_SCRUB_BARS))
+    scrub_start = max(0, n - _HISTORY_SCRUB_BARS)
+    actual_lb = min(spec.migration_lookback, max(1, n - 1))
+    mig_idx = max(0, n - 1 - actual_lb)
+
+    # Build price grid covering 100% of bars that deposit into this timeframe
+    # so out-of-window historical chips NEVER get clamped into edge bins as fake peaks.
+    if spec.trailing_only:
+        calc_from = max(0, min(mig_idx, scrub_start) - spec.window_bars)
+        grid_source = full.iloc[calc_from:]
+    else:
+        calc_from = 0
+        grid_source = full
+
     low_min = float(grid_source["low"].min())
     high_max = float(grid_source["high"].max())
     if high_max <= low_min:
@@ -330,10 +341,6 @@ def compute_cyq_for_timeframe(
     grid_lo = max(0.01, low_min - pad)
     grid_hi = high_max + pad
     price_grid = np.linspace(grid_lo, grid_hi, _NUM_BINS)
-
-    scrub_start = max(0, n - _HISTORY_SCRUB_BARS)
-    actual_lb = min(spec.migration_lookback, max(1, n - 1))
-    mig_idx = max(0, n - 1 - actual_lb)
 
     # Pre-extract per-bar turnover & triangular deposits for clean, fast loops
     raw_turns = np.array(
@@ -379,7 +386,6 @@ def compute_cyq_for_timeframe(
         # Computed cleanly in O(window * bins) only for indices needed (mig_idx & scrub_start..n-1).
         win = spec.window_bars
         day_dists: list[np.ndarray] = []
-        calc_from = max(0, min(mig_idx, scrub_start) - win)
         for i in range(n):
             if i < calc_from:
                 day_dists.append(np.empty(0, dtype=np.float64))

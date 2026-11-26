@@ -246,7 +246,10 @@ function renderDualCharts() {
   const kLow = Math.min(...kline.map((d) => d.low));
   const kHigh = Math.max(...kline.map((d) => d.high));
   const userCost = data.risk.position_assessment.user_cost;
-  const anchors = [kLow, kHigh, tfData.latest.p15, tfData.latest.p85];
+  const anchors = [kLow, kHigh];
+  // Include nearby p15/p85 only if they won't squash the visible K-line range
+  if (tfData.latest.p15 >= kLow * 0.72) anchors.push(tfData.latest.p15);
+  if (tfData.latest.p85 <= kHigh * 1.28) anchors.push(tfData.latest.p85);
   if (userCost) anchors.push(userCost);
   if (data.risk.invalidation_price) anchors.push(data.risk.invalidation_price);
   const rawMin = Math.min(...anchors);
@@ -480,7 +483,7 @@ function renderDualCharts() {
         series: [
           {
             type: "bar",
-            barWidth: 4,
+            barWidth: 3,
             data: barData,
             markLine: { symbol: "none", silent: true, data: cyqMarks },
           },

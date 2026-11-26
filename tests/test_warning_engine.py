@@ -82,8 +82,10 @@ def test_bear_market_veto_overrides_stock_signal_to_red():
     assert any(w.code == "MARKET_BEAR_VETO" for w in risk.hard_warnings)
 
 
-def test_slow_bear_market_distinguishes_clean_defensive_stock_as_yellow():
-    # Slow bear market (indices below MA60, but flat today, NOT acute crash)
+def test_bear_veto_always_stays_red_even_for_defensive_stock():
+    # Round 2 regression: market-wide bear veto MUST be an unconditional red card
+    # with NO yellow downgrade and NO position-sizing/buy suggestion, even when an
+    # individual stock looks resilient above MA20 (prevents late catch-up crash traps).
     slow_bear = aggregate_market_weather(
         "2026-11-26",
         is_historical=False,
@@ -104,13 +106,17 @@ def test_slow_bear_market_distinguishes_clean_defensive_stock_as_yellow():
         advancing=1730,
         declining=3395,
     )
-    # Slow steady defensive bank stock (right-side intact, modest deviation from avg cost)
+    assert slow_bear.veto_active is True
     closes = list(np.linspace(38.0, 41.5, 220))
     df = _make_df(closes, turns=[1.0] * 220)
     cyq = compute_multi_timeframe_cyq(df)
     risk = evaluate_risk_dashboard(df, slow_bear, cyq, StockExtras())
-    assert risk.overall_light == "yellow"
-    assert "逆势偏强" in risk.overall_label
+
+    assert risk.overall_light == "red"
+    assert risk.left_side_blocked is True
+    assert "严禁" in risk.overall_headline
+    assert "≤10%" not in risk.overall_headline
+    assert risk.right_side_conditions[3]["passed"] is False
 
 
 def test_crash_after_top_distribution_detected_as_breakdown():

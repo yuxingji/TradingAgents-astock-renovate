@@ -571,36 +571,25 @@ def evaluate_risk_dashboard(
     invalidation_price = round(min(max(raw_stop, floor_stop), ceiling_stop), 2)
 
     # Overall traffic light:
-    # - Acute crash / left-side stock breakdown / >=2 stock red warnings -> RED.
-    # - In a weak/bear market, if the individual stock ITSELF passes all 3
-    #   right-side trend & chip checks with ZERO stock-level red warnings (e.g.
-    #   defensive bank stocks trending cleanly above MA20/MA60) AND the market is
-    #   not in an acute panic crash day, distinguish it as YELLOW ("逆势偏强·极轻仓防守")
-    #   rather than lumping it together with falling knives!
+    # Market-wide bear veto is an UNCONDITIONAL red card (一票否决): never downgrade
+    # to yellow or suggest any entry/position size during a bear-market breakdown.
     stock_red_count = sum(
         1 for w in hard_warnings if w.severity == "red" and w.code != "MARKET_BEAR_VETO"
     )
-    acute_market_crash = market_weather.veto_active and (
-        (market_weather.advance_ratio_pct is not None and market_weather.advance_ratio_pct < 20.0)
-        or sum(1 for i in market_weather.indices if i.change_pct <= -2.0) >= 2
-    )
     stock_right_side_strong = no_new_low and above_rising_ma20 and not_distributing and stock_red_count == 0
 
-    if acute_market_crash or pullback.risk_level == "red" or stock_red_count >= 2 or (market_weather.veto_active and not stock_right_side_strong):
+    if market_weather.veto_active or pullback.risk_level == "red" or stock_red_count >= 2:
         overall_light: Literal["red", "yellow", "green"] = "red"
         overall_label = "🔴 高危红灯 · 严禁买入/抄底"
-        overall_headline = (
-            "触发硬风控红灯！当前严禁追高、严禁左侧抄底、严禁亏损补仓。"
-            if not market_weather.veto_active
-            else "大盘处于熊市破位区间且个股存在套牢/追高/左侧风险！严禁抄底与补仓。"
-        )
-    elif market_weather.veto_active and stock_right_side_strong:
-        overall_light = "yellow"
-        overall_label = "🟡 大盘弱势压制 · 个股逆势偏强"
-        overall_headline = (
-            f"大盘整体仍处熊市弱势，但该股自身筹码结构与右侧趋势健康（逆势防御特征）；"
-            f"绝不可重仓追高，若参与须极轻仓（≤10%）且跌破 {invalidation_price:.2f} 元无条件止损。"
-        )
+        if market_weather.veto_active and stock_right_side_strong:
+            overall_headline = (
+                "大盘系统性红牌一票否决！即便该股短期抗跌，熊市中逆势抱团股极易后期补跌，"
+                "严禁任何买入、抄底与补仓。"
+            )
+        elif market_weather.veto_active:
+            overall_headline = "大盘系统性红牌一票否决！管住手就是赚到，严禁任何左侧抄底与补仓行为。"
+        else:
+            overall_headline = "触发硬风控红灯！当前严禁追高、严禁左侧抄底、严禁亏损补仓。"
     elif left_side_blocked or stock_red_count == 1 or pullback.risk_level == "yellow":
         overall_light = "yellow"
         overall_label = "🟡 谨慎黄灯 · 观察为主"

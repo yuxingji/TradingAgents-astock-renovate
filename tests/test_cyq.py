@@ -98,3 +98,35 @@ def test_cyq_clean_rally_after_2y_base_not_misclassified_as_distributing():
     mid_cyq = compute_cyq_for_timeframe(df, TIMEFRAME_SPECS[1])
     assert long_cyq.migration.status != "distributing"
     assert mid_cyq.migration.status != "distributing"
+
+
+def test_cyq_mid_grid_covers_full_history_no_edge_pileup_after_rerating():
+    # Regression (Round 2): low-turnover (0.4%) blue chip sideways at ~50 for 3 years,
+    # then re-rated to 90-110 over the last year. Mid-term CYQ accumulates from full
+    # history, so its grid MUST span [~50, ~110] — old 50-yuan chips must sit near 50,
+    # NEVER clamped into an artificial ~88-yuan edge spike polluting p15 / stop-loss!
+    rng = np.random.default_rng(42)
+    base_3y = list(50.0 + rng.uniform(-1.5, 1.5, size=750))
+    rerated_1y = list(np.linspace(90.0, 110.0, 250) + rng.uniform(-1.0, 1.0, size=250))
+    df = _make_ohlcv(base_3y + rerated_1y, turnover_pct=0.4, spread=0.01)
+
+    res = compute_multi_timeframe_cyq(df)
+    mid = res["mid"]
+    short = res["short"]
+
+    # Mid grid must cover the 50-yuan historical base; no fake spike at ~88
+    assert mid.price_grid[0] < 55.0
+    assert mid.latest.bins[0] < 5.0
+    # Old 50-yuan chips must stay around 50, NOT piled near 88
+    near_88_share = sum(
+        b for p, b in zip(mid.price_grid, mid.latest.bins) if 85.0 <= p <= 91.0
+    )
+    assert near_88_share < 15.0
+    assert mid.latest.p15 < 60.0
+    assert not (85.0 <= mid.latest.main_peak_price <= 91.0)
+
+    # Short (trailing 90d newly formed chips) must live cleanly inside the recent 90d range
+    recent_90_low = float(df.tail(90)["low"].min())
+    recent_90_high = float(df.tail(90)["high"].max())
+    assert recent_90_low <= short.latest.avg_cost <= recent_90_high
+    assert short.latest.bins[0] < 10.0
