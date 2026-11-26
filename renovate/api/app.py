@@ -1,0 +1,243 @@
+"""FastAPI application exposing CYQ analysis, market weather, AI diagnosis & journal."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Literal
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from renovate import __version__
+from renovate.ai.diagnosis import run_anti_sycophancy_diagnosis
+from renovate.analytics.cyq import compute_multi_timeframe_cyq
+from renovate.analytics.market_weather import build_market_weather
+from renovate.analytics.warning_engine import evaluate_risk_dashboard
+from renovate.config import AppConfig
+from renovate.data.client import AShareDataClient, is_historical_date, parse_as_of_date
+from renovate.data.models import (
+    AnalysisResponse,
+    DiagnoseRequest,
+    DiagnoseResponse,
+    MarketWeather,
+    PaperTradeCreate,
+    PaperTradeEntry,
+    SearchResult,
+)
+from renovate.storage.journal import PaperTradeJournal
+
+logger = logging.getLogger(__name__)
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+
+
+def create_app(
+    config: AppConfig | None = None,
+    data_client: AShareDataClient | None = None,
+    journal: PaperTradeJournal | None = None,
+) -> FastAPI:
+    cfg = config or AppConfig.from_env()
+    client = data_client or AShareDataClient(cfg)
+    trade_journal = journal or PaperTradeJournal(cfg.journal_db_path)
+
+    app = FastAPI(
+        title="TradingAgents-astock Renovate · 大A筹码分析预警助手",
+        version=__version__,
+    )
+    # Intentionally NO wildcard CORS middleware: the frontend is served same-origin
+    # by FastAPI, preventing untrusted browser tabs from querying localhost APIs
+    # or mutating the local paper-trade journal.
+
+    def _run_full_analysis(
+        ticker: str,
+        as_of_date: str | None = None,
+        holding_status: Literal["watching", "holding"] = "watching",
+        user_cost: float | None = None,
+        position_pct: float | None = None,
+    ) -> AnalysisResponse:
+        cutoff = parse_as_of_date(as_of_date)
+        hist = is_historical_date(cutoff)
+        code, resolved_name = client.resolve_ticker(ticker)
+
+        df, turnover_estimated = client.fetch_daily_kline(code=code, as_of_date=cutoff, years=4)
+        if df.empty or len(df) < 10:
+            raise ValueError(f"未能获取到 {code} ({resolved_name}) 截至 {cutoff} 的足够历史 K 线数据。")
+
+        quote = client.fetch_quote(code, as_of_date=cutoff)
+        display_name = quote.name if quote.name and quote.name != code else resolved_name
+
+        # If historical replay, align quote displayed price with cutoff bar close (no look-ahead)
+        last_bar = df.iloc[-1]
+        actual_date = str(last_bar["date"])[:10]
+        if hist or quote.price <= 0:
+            quote = quote.model_copy(
+                update={
+                    "name": display_name,
+                    "price": round(float(last_bar["close"]), 2),
+                    "open": round(float(last_bar["open"]), 2),
+                    "high": round(float(last_bar["high"]), 2),
+                    "low": round(float(last_bar["low"]), 2),
+                    "change_pct": round(float(last_bar.get("pct_chg", 0.0)), 2),
+                    "turnover_pct": round(float(last_bar.get("turnover_pct", 0.0)), 2),
+                }
+            )
+
+        weather = build_market_weather(client, as_of_date=cutoff)
+        extras = client.fetch_stock_extras(code, as_of_date=cutoff)
+        cyq_map = compute_multi_timeframe_cyq(df, turnover_estimated=turnover_estimated)
+        risk = evaluate_risk_dashboard(
+            df=df,
+            market_weather=weather,
+            cyq_map=cyq_map,
+            extras=extras,
+            holding_status=holding_status,
+            user_cost=user_cost,
+            position_pct=position_pct,
+        )
+
+        # Prepare last 180 bars for interactive K-line chart (matches CYQ scrubber history)
+        chart_df = df.copy()
+        chart_df["ma20"] = chart_df["close"].rolling(20, min_periods=1).mean().round(2)
+        chart_df["ma60"] = chart_df["close"].rolling(60, min_periods=1).mean().round(2)
+        chart_df["ma120"] = chart_df["close"].rolling(120, min_periods=1).mean().round(2)
+        kline_rows = [
+            {
+                "date": str(r["date"])[:10],
+                "open": round(float(r["open"]), 2),
+                "close": round(float(r["close"]), 2),
+                "low": round(float(r["low"]), 2),
+                "high": round(float(r["high"]), 2),
+                "volume": round(float(r["volume"]), 1),
+                "pct_chg": round(float(r.get("pct_chg", 0.0)), 2),
+                "turnover_pct": round(float(r.get("turnover_pct", 0.0)), 2),
+                "ma20": round(float(r["ma20"]), 2),
+                "ma60": round(float(r["ma60"]), 2),
+                "ma120": round(float(r["ma120"]), 2),
+            }
+            for _, r in chart_df.tail(180).iterrows()
+        ]
+
+        return AnalysisResponse(
+            code=code,
+            name=display_name,
+            as_of_date=actual_date,
+            is_historical=hist,
+            quote=quote,
+            market_weather=weather,
+            extras=extras,
+            kline=kline_rows,
+            cyq=cyq_map,
+            risk=risk,
+            llm_configured=bool(cfg.llm_api_key),
+        )
+
+    @app.get("/api/health")
+    def health() -> dict:
+        return {
+            "status": "ok",
+            "version": __version__,
+            "llm_configured": bool(cfg.llm_api_key),
+            "default_llm_base_url": cfg.llm_base_url,
+            "default_llm_model": cfg.llm_model,
+        }
+
+    @app.get("/api/search", response_model=list[SearchResult])
+    def search(q: str = Query(..., min_length=1, max_length=32)) -> list[SearchResult]:
+        return client.search_stocks(q, limit=8)
+
+    @app.get("/api/market-weather", response_model=MarketWeather)
+    def market_weather(as_of_date: str | None = None) -> MarketWeather:
+        try:
+            return build_market_weather(client, as_of_date=as_of_date)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/analyze", response_model=AnalysisResponse)
+    def analyze(
+        ticker: str = Query(..., min_length=1, max_length=32),
+        as_of_date: str | None = None,
+        holding_status: Literal["watching", "holding"] = "watching",
+        user_cost: float | None = Query(default=None, gt=0),
+        position_pct: float | None = Query(default=None, ge=0, le=100),
+    ) -> AnalysisResponse:
+        try:
+            return _run_full_analysis(
+                ticker=ticker,
+                as_of_date=as_of_date,
+                holding_status=holding_status,
+                user_cost=user_cost,
+                position_pct=position_pct,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Analyze failed for %s", ticker)
+            raise HTTPException(status_code=502, detail=f"获取或计算数据失败：{exc}") from exc
+
+    @app.post("/api/diagnose", response_model=DiagnoseResponse)
+    def diagnose(req: DiagnoseRequest) -> DiagnoseResponse:
+        try:
+            analysis = _run_full_analysis(
+                ticker=req.ticker,
+                as_of_date=req.as_of_date,
+                holding_status=req.holding_status,
+                user_cost=req.user_cost,
+                position_pct=req.position_pct,
+            )
+            return run_anti_sycophancy_diagnosis(
+                analysis=analysis,
+                config=cfg,
+                override_base_url=req.llm_base_url,
+                override_model=req.llm_model,
+                override_api_key=req.llm_api_key,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("LLM diagnosis failed for %s", req.ticker)
+            raise HTTPException(status_code=502, detail=f"AI 诊断调用失败：{exc}") from exc
+
+    @app.get("/api/journal", response_model=list[PaperTradeEntry])
+    def list_journal() -> list[PaperTradeEntry]:
+        entries = trade_journal.list_trades()
+        settled: list[PaperTradeEntry] = []
+        kline_memo: dict[str, object] = {}
+        for item in entries:
+            if item.code not in kline_memo:
+                try:
+                    df, _ = client.fetch_daily_kline(code=item.code, years=2)
+                    kline_memo[item.code] = df
+                except Exception:
+                    kline_memo[item.code] = None
+            df = kline_memo[item.code]
+            settled.append(trade_journal.settle_entry(item, df) if df is not None else item)
+        return settled
+
+    @app.post("/api/journal", response_model=PaperTradeEntry)
+    def create_journal(item: PaperTradeCreate) -> PaperTradeEntry:
+        entry = trade_journal.add_trade(item)
+        try:
+            df, _ = client.fetch_daily_kline(code=entry.code, years=2)
+            return trade_journal.settle_entry(entry, df)
+        except Exception:
+            return entry
+
+    @app.delete("/api/journal/{trade_id}")
+    def delete_journal(trade_id: int) -> dict:
+        deleted = trade_journal.delete_trade(trade_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="记录不存在")
+        return {"deleted": True, "id": trade_id}
+
+    if WEB_DIR.is_dir():
+        app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+
+        @app.get("/", include_in_schema=False)
+        def serve_index() -> FileResponse:
+            return FileResponse(WEB_DIR / "index.html")
+
+    return app
+
+
+app = create_app()

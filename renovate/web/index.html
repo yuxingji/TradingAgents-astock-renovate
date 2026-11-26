@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CYQ 筹码哨兵 · 大A多周期筹码预警助手 (Renovate)</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="/static/vendor/echarts.min.js" onerror="this.onerror=null;this.src='https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js'"></script>
+</head>
+<body>
+  <div class="bg-orb orb-1"></div>
+  <div class="bg-orb orb-2"></div>
+
+  <!-- Top Navigation & Blind Structured Query Bar -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">CYQ</div>
+      <div>
+        <div class="brand-title">筹码哨兵 <span class="badge-renovate">RENOVATE</span></div>
+        <div class="brand-sub">大A三周期筹码预警 · 反情绪交易冷静助手</div>
+      </div>
+    </div>
+
+    <form id="query-form" class="query-bar" autocomplete="off">
+      <div class="search-wrap">
+        <input
+          id="ticker-input"
+          type="text"
+          placeholder="输入A股代码或名称（如 600519 / 茅台）"
+          value="600519"
+          required
+        />
+        <div id="search-dropdown" class="search-dropdown hidden"></div>
+      </div>
+
+      <div class="field-group" title="留空为实时最新；填历史日期可无未来函数复盘（如股灾日）">
+        <label for="date-input">复盘日期</label>
+        <input id="date-input" type="date" />
+      </div>
+
+      <div class="field-group">
+        <label for="holding-select">状态</label>
+        <select id="holding-select">
+          <option value="watching">空仓观察</option>
+          <option value="holding">我已持有</option>
+        </select>
+      </div>
+
+      <div class="field-group hidden" id="cost-field-group">
+        <label for="cost-input">我的成本(元)</label>
+        <input id="cost-input" type="number" step="0.01" min="0.01" placeholder="如 1550" />
+      </div>
+
+      <button type="submit" id="analyze-btn" class="btn btn-primary">
+        <span class="btn-icon">⚡</span> 立即体检
+      </button>
+    </form>
+
+    <div class="top-actions">
+      <button id="theme-toggle" class="btn btn-ghost" title="切换暗夜终端 / 长辈护眼大字浅色模式">
+        ☀️ 长辈大字浅色
+      </button>
+      <button id="settings-btn" class="btn btn-ghost" title="配置国内直连大模型 API">
+        ⚙️ API 设置
+      </button>
+    </div>
+  </header>
+
+  <!-- Quick Presets Bar -->
+  <div class="presets-bar">
+    <span class="preset-label">快捷标的：</span>
+    <button class="chip-btn" data-ticker="600519">贵州茅台 600519</button>
+    <button class="chip-btn" data-ticker="300750">宁德时代 300750</button>
+    <button class="chip-btn" data-ticker="300059">东方财富 300059</button>
+    <button class="chip-btn" data-ticker="688256">寒武纪 688256</button>
+    <button class="chip-btn" data-ticker="002594">比亚迪 002594</button>
+    <span class="preset-divider">|</span>
+    <span class="preset-label">历史复盘：</span>
+    <button class="chip-btn chip-replay" data-date="2026-07-15">⏪ 回放 2026-07-15</button>
+    <button class="chip-btn chip-replay" data-date="">📍 回到最新日期</button>
+  </div>
+
+  <main class="container">
+    <!-- Loading Overlay Banner -->
+    <div id="loading-bar" class="loading-bar hidden">
+      <div class="spinner"></div>
+      <span id="loading-text">正在直连行情与计算长/中/短三周期筹码分布...</span>
+    </div>
+
+    <!-- Error Toast -->
+    <div id="error-banner" class="error-banner hidden"></div>
+
+    <!-- 1. Global Market Weather Station (总开关) -->
+    <section id="weather-section" class="card weather-card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">🌦️ 大盘气象站 · 系统性风控总开关</h2>
+          <p class="card-subtitle" id="weather-date-label">先看天吃饭，大盘破位时一票否决所有左侧抄底</p>
+        </div>
+        <div id="weather-regime-badge" class="status-pill pill-yellow">加载中...</div>
+      </div>
+
+      <div id="veto-banner" class="veto-banner hidden"></div>
+
+      <div class="indices-grid" id="indices-grid"></div>
+
+      <div class="breadth-row" id="breadth-row">
+        <div class="breadth-meta">
+          <span id="breadth-text">市场涨跌宽度加载中...</span>
+          <span id="turnover-total" class="mono"></span>
+        </div>
+        <div class="breadth-bar">
+          <div id="breadth-up" class="breadth-up" style="width: 50%"></div>
+          <div id="breadth-down" class="breadth-down" style="width: 50%"></div>
+        </div>
+      </div>
+      <div class="weather-signals" id="weather-signals"></div>
+    </section>
+
+    <!-- 2. Hero Verdict Card -->
+    <section id="hero-section" class="card hero-card hidden">
+      <div class="hero-top">
+        <div class="hero-identity">
+          <div class="stock-title-row">
+            <h1 id="stock-name">--</h1>
+            <span id="stock-code" class="code-tag mono">------</span>
+            <span id="historical-badge" class="hist-tag hidden">历史复盘模式 · 无未来函数</span>
+          </div>
+          <div class="price-row">
+            <span id="stock-price" class="hero-price mono">--</span>
+            <span id="stock-chg" class="hero-chg mono">--</span>
+            <span id="stock-meta" class="stock-meta mono"></span>
+          </div>
+        </div>
+
+        <div class="hero-verdict-box" id="hero-verdict-box">
+          <div id="overall-light-label" class="verdict-badge">--</div>
+          <div id="overall-headline" class="verdict-headline">--</div>
+        </div>
+
+        <div class="hero-actions">
+          <button id="paper-fish-btn" class="btn btn-amber" title="手痒想抄底？先记一笔10万虚拟单，别动真钱！">
+            🛡️ 手痒模拟抄底 10万
+          </button>
+          <button id="ai-diagnose-btn" class="btn btn-neon">
+            🧠 反迎合 AI 深度会诊
+          </button>
+        </div>
+      </div>
+
+      <div id="snapshot-warning" class="snapshot-warning hidden"></div>
+
+      <!-- 5 Key Numeric Tiles -->
+      <div class="kpi-grid">
+        <div class="kpi-tile">
+          <div class="kpi-label">中期平均成本</div>
+          <div id="kpi-avg-cost" class="kpi-value mono">--</div>
+          <div id="kpi-cost-bias" class="kpi-sub">偏离 --</div>
+        </div>
+        <div class="kpi-tile">
+          <div class="kpi-label">当前获利盘比例</div>
+          <div id="kpi-profit" class="kpi-value mono">--</div>
+          <div id="kpi-profit-hint" class="kpi-sub">--</div>
+        </div>
+        <div class="kpi-tile">
+          <div class="kpi-label">90% 筹码集中度</div>
+          <div id="kpi-conc" class="kpi-value mono">--</div>
+          <div id="kpi-conc-hint" class="kpi-sub">--</div>
+        </div>
+        <div class="kpi-tile">
+          <div class="kpi-label">上方 15% 套牢墙</div>
+          <div id="kpi-trap" class="kpi-value mono">--</div>
+          <div id="kpi-trap-hint" class="kpi-sub">--</div>
+        </div>
+        <div class="kpi-tile kpi-danger">
+          <div class="kpi-label">硬止损 / 证伪底线</div>
+          <div id="kpi-stop" class="kpi-value mono">--</div>
+          <div id="kpi-zones" class="kpi-sub">支撑 / 阻力 --</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Flagship Interactive K-Line + 60fps Synced Multi-Timeframe CYQ Chart -->
+    <section id="chart-section" class="card chart-card hidden">
+      <div class="chart-toolbar">
+        <div>
+          <h2 class="card-title">📊 K 线与三周期筹码峰实时联动图</h2>
+          <p class="card-subtitle">鼠标在左侧 K 线滑过任意日期，右侧筹码峰实时还原该日筹码结构（红=获利盘，蓝=套牢盘）</p>
+        </div>
+        <div class="tf-tabs" id="tf-tabs">
+          <button class="tf-tab active" data-tf="long">长周期 · 月线级(3年)</button>
+          <button class="tf-tab" data-tf="mid">中周期 · 周线级(1年)</button>
+          <button class="tf-tab" data-tf="short">短周期 · 日线级(90日)</button>
+        </div>
+      </div>
+
+      <!-- Hover Scrubber Live HUD -->
+      <div class="scrubber-hud" id="scrubber-hud">
+        <span>📅 截面日期：<strong id="hud-date" class="mono">--</strong></span>
+        <span>收盘：<strong id="hud-close" class="mono">--</strong></span>
+        <span>获利盘：<strong id="hud-profit" class="mono">--</strong></span>
+        <span>平均成本：<strong id="hud-avg" class="mono">--</strong></span>
+        <span>主峰价：<strong id="hud-peak" class="mono">--</strong></span>
+        <span>90%集中度：<strong id="hud-conc" class="mono">--</strong></span>
+        <span>上方套牢：<strong id="hud-trap" class="mono">--</strong></span>
+        <span id="hud-est-tag" class="est-tag hidden">换手率为估算值</span>
+      </div>
+
+      <div class="dual-chart-wrap">
+        <div id="kline-chart" class="echart-kline"></div>
+        <div id="cyq-chart" class="echart-cyq"></div>
+      </div>
+
+      <!-- Chip Migration Meter -->
+      <div class="migration-box" id="migration-box">
+        <div class="migration-head">
+          <span class="migration-title">🔀 筹码搬家监测（识别主力高位派发 vs 低位锁仓）</span>
+          <span id="migration-badge" class="status-pill">--</span>
+        </div>
+        <p id="migration-summary" class="migration-summary">--</p>
+        <div class="migration-bars">
+          <div class="mig-metric">
+            <span>低位区筹码变化</span>
+            <strong id="mig-low" class="mono">--</strong>
+          </div>
+          <div class="mig-metric">
+            <span>高位区筹码变化</span>
+            <strong id="mig-high" class="mono">--</strong>
+          </div>
+          <div class="mig-metric">
+            <span>主要筹码峰位置</span>
+            <strong id="mig-peaks" class="mono">--</strong>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Deterministic Hard Rules & Pullback vs Breakdown Center -->
+    <section id="rules-section" class="grid-2 hidden">
+      <!-- Left: Pullback vs Breakdown + Right-Side Gate -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">⚔️ 「健康回踩 vs 见顶瓦解」5 维硬鉴别</h2>
+            <p class="card-subtitle">先由确定性代码判定，大模型无权篡改</p>
+          </div>
+          <div id="pvb-badge" class="status-pill">--</div>
+        </div>
+        <p id="pvb-summary" class="pvb-summary">--</p>
+        <div id="pvb-checklist" class="check-list"></div>
+
+        <hr class="divider" />
+
+        <h3 class="sub-title">🚧 左侧禁买 · 右侧企稳 4 条铁律门禁</h3>
+        <div id="right-side-gate" class="gate-list"></div>
+      </div>
+
+      <!-- Right: All Hard Warnings + Position Rule + Extras -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">🚨 筹码与排雷红绿灯体检表</h2>
+            <p class="card-subtitle">追高偏离 · 套牢墙 · 筹码搬家 · 解禁 · 股东户数 · 主力资金</p>
+          </div>
+        </div>
+
+        <!-- Position Discipline Box -->
+        <div id="position-box" class="position-box">
+          <div class="pos-title">🎯 当前仓位与纪律指引</div>
+          <p id="pos-zone" class="pos-desc"></p>
+          <p id="pos-rule" class="pos-rule"></p>
+          <div id="pos-avg-warn" class="avg-warn hidden"></div>
+        </div>
+
+        <div id="hard-warnings-list" class="warning-cards"></div>
+
+        <!-- Extras Summary Strip -->
+        <div class="extras-strip" id="extras-strip"></div>
+      </div>
+    </section>
+
+    <!-- 5. Anti-Sycophancy AI Deep Diagnosis -->
+    <section id="ai-section" class="card ai-card hidden">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">🧠 反迎合 AI 冷静会诊（盲测隔离 · 低温风控官）</h2>
+          <p class="card-subtitle">严禁自由聊天诱导；只读取客观数字与硬红绿灯；强制先泼冷水、后讲条件</p>
+        </div>
+        <span id="ai-model-tag" class="code-tag mono">待调用</span>
+      </div>
+
+      <div id="ai-loading" class="ai-loading hidden">
+        <div class="spinner"></div>
+        <span>正在将脱敏客观数据包发送给反迎合风控官，请稍候（约 10–30 秒）...</span>
+      </div>
+
+      <div id="ai-content" class="ai-grid hidden">
+        <div class="ai-box ai-box-red">
+          <h3>🔴 最致命的 3 个风险（先泼冷水）</h3>
+          <ul id="ai-risks"></ul>
+        </div>
+        <div class="ai-box">
+          <h3>📊 三周期筹码大白话解读</h3>
+          <p id="ai-chip"></p>
+        </div>
+        <div class="ai-box ai-box-amber">
+          <h3>🛑 证伪止损底线</h3>
+          <p id="ai-invalidation"></p>
+        </div>
+        <div class="ai-box ai-box-blue">
+          <h3>🧭 冷酷行动建议</h3>
+          <p id="ai-action"></p>
+        </div>
+      </div>
+      <div id="ai-disclaimer" class="ai-disclaimer hidden"></div>
+    </section>
+
+    <!-- 6. Anti-Gambler Twin Tools: Loss Calculator + Paper Bottom-Fish Journal -->
+    <section class="grid-2 bottom-tools">
+      <!-- Brutal Loss & Averaging-Down Calculator -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">🧮 残酷解套与补仓亏损计算器</h2>
+            <p class="card-subtitle">专治“跌多了补一笔摊低成本好回本”的赌徒错觉</p>
+          </div>
+        </div>
+
+        <div class="calc-grid">
+          <div class="calc-field">
+            <label>已投入本金（万元）</label>
+            <input id="calc-principal" type="number" value="20" min="1" step="1" />
+          </div>
+          <div class="calc-field">
+            <label>当前已亏损（%）</label>
+            <input id="calc-loss-pct" type="number" value="25" min="1" max="90" step="1" />
+          </div>
+          <div class="calc-field">
+            <label>打算再补仓（万元）</label>
+            <input id="calc-add-money" type="number" value="20" min="0" step="1" />
+          </div>
+          <div class="calc-field">
+            <label>万一补完继续跌（%）</label>
+            <input id="calc-extra-drop" type="number" value="20" min="5" max="70" step="5" />
+          </div>
+        </div>
+
+        <div class="calc-results" id="calc-results"></div>
+      </div>
+
+      <!-- Paper Bottom-Fish Journal -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">📓 手痒模拟抄底本（躲坑复盘账本）</h2>
+            <p class="card-subtitle">觉得见底手痒时先记虚拟单，系统自动回填 +5日/+15日 真实盈亏</p>
+          </div>
+          <div id="journal-stats" class="status-pill pill-neutral">0 笔记录</div>
+        </div>
+
+        <div class="journal-table-wrap">
+          <table class="journal-table">
+            <thead>
+              <tr>
+                <th>日期 / 标的</th>
+                <th>信号</th>
+                <th>模拟价</th>
+                <th>+5日</th>
+                <th>+15日</th>
+                <th>至今盈亏</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="journal-tbody">
+              <tr><td colspan="7" class="empty-cell">暂无记录。点击上方「🛡️ 手痒模拟抄底 10万」即可记一笔！</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- API Settings Modal -->
+  <div id="settings-modal" class="modal hidden">
+    <div class="modal-backdrop" id="modal-backdrop"></div>
+    <div class="modal-dialog card">
+      <div class="card-header">
+        <h2 class="card-title">⚙️ 国内直连大模型 API 设置</h2>
+        <button id="close-modal-btn" class="btn btn-ghost">✕</button>
+      </div>
+      <p class="card-subtitle" style="margin-bottom:14px;">
+        仅保存在本机浏览器本地存储（不上传任何第三方）。不配置也能免费使用全部筹码图与硬预警功能。
+      </p>
+
+      <div class="preset-api-row">
+        <button class="chip-btn" data-api-preset="deepseek">DeepSeek</button>
+        <button class="chip-btn" data-api-preset="qwen">通义千问 Qwen</button>
+        <button class="chip-btn" data-api-preset="zhipu">智谱 GLM</button>
+      </div>
+
+      <div class="modal-form">
+        <label>Base URL (OpenAI 兼容地址)</label>
+        <input id="cfg-base-url" type="text" placeholder="https://api.deepseek.com/v1" />
+
+        <label>模型名称 (Model)</label>
+        <input id="cfg-model" type="text" placeholder="deepseek-chat" />
+
+        <label>API Key（留空则使用后端 .env 配置）</label>
+        <input id="cfg-api-key" type="password" placeholder="sk-..." />
+
+        <div class="modal-actions">
+          <button id="save-settings-btn" class="btn btn-primary">保存配置</button>
+          <button id="clear-settings-btn" class="btn btn-ghost">清空本地密钥</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <footer class="footer">
+    TradingAgents-astock Renovate · 所有筹码计算与红绿灯规则基于公开历史数据，仅供交易纪律辅助，不构成任何投资建议。
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

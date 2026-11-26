@@ -1,0 +1,100 @@
+"""Unit tests for the multi-timeframe CYQ chip distribution engine."""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from renovate.analytics.cyq import TIMEFRAME_SPECS, compute_cyq_for_timeframe, compute_multi_timeframe_cyq
+
+
+def _make_ohlcv(closes: list[float], turnover_pct: float | list[float] = 2.5, spread: float = 0.02) -> pd.DataFrame:
+    dates = pd.bdate_range("2024-01-02", periods=len(closes))
+    rows = []
+    for i, c in enumerate(closes):
+        tr = turnover_pct[i] if isinstance(turnover_pct, list) else turnover_pct
+        prev = closes[i - 1] if i > 0 else c
+        rows.append(
+            {
+                "date": dates[i].strftime("%Y-%m-%d"),
+                "open": round(prev, 2),
+                "high": round(c * (1 + spread), 2),
+                "low": round(c * (1 - spread), 2),
+                "close": round(c, 2),
+                "volume": 100000.0,
+                "amount": 100000.0 * c * 100.0,
+                "pct_chg": round((c / prev - 1.0) * 100.0, 2) if i > 0 else 0.0,
+                "turnover_pct": tr,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def test_cyq_bins_sum_to_100_and_all_timeframes_present():
+    closes = [10.0 + 0.02 * i for i in range(300)]
+    df = _make_ohlcv(closes, turnover_pct=2.0)
+    res = compute_multi_timeframe_cyq(df)
+
+    assert set(res.keys()) == {"long", "mid", "short"}
+    for tf in res.values():
+        total = sum(tf.latest.bins)
+        assert 99.0 <= total <= 101.0
+        assert 0.0 <= tf.latest.profit_ratio <= 100.0
+        assert tf.latest.p5 <= tf.latest.p50 <= tf.latest.p95
+        assert len(tf.history_snapshots) <= 180
+        assert tf.history_snapshots[-1].date == df.iloc[-1]["date"]
+
+
+def test_cyq_tight_consolidation_has_low_concentration():
+    closes = [20.0 + 0.1 * np.sin(i / 3.0) for i in range(150)]
+    df = _make_ohlcv(closes, turnover_pct=3.0, spread=0.005)
+    mid = compute_cyq_for_timeframe(df, TIMEFRAME_SPECS[1])
+    assert mid.latest.concentration_90 < 8.0
+    assert 19.5 <= mid.latest.avg_cost <= 20.5
+
+
+def test_cyq_detects_top_distribution_chip_migration():
+    # 120 days flat base at 10.0 -> 30 days sharp rally to 25.0 -> 45 days heavy turnover at 25.0
+    closes = [10.0] * 120 + list(np.linspace(10.0, 25.0, 30)) + [25.0] * 45
+    turns = [2.0] * 120 + [3.0] * 30 + [12.0] * 45
+    df = _make_ohlcv(closes, turnover_pct=turns, spread=0.015)
+
+    res = compute_cyq_for_timeframe(df, TIMEFRAME_SPECS[0])
+    assert res.migration.status == "distributing"
+    assert res.migration.low_zone_delta_pct <= -12.0
+    assert res.migration.high_zone_delta_pct >= 12.0
+
+
+def test_cyq_handles_one_word_limit_bars_without_nan():
+    closes = [10.0] * 30 + [11.0, 12.1, 13.31]
+    df = _make_ohlcv(closes, turnover_pct=1.0, spread=0.0)  # high == low
+    res = compute_cyq_for_timeframe(df, TIMEFRAME_SPECS[2])
+    assert not np.isnan(res.latest.avg_cost)
+    assert res.latest.profit_ratio >= 95.0
+
+
+def test_cyq_low_turnover_bluechip_has_no_bar0_spike():
+    # Regression #1: 0.3% daily turnover (Moutai/ICBC level) across long & 90d short
+    # timeframes must NEVER pile 70%+ chips onto the first bar of the window.
+    closes = list(np.linspace(4.0, 9.0, 400))
+    df = _make_ohlcv(closes, turnover_pct=0.3, spread=0.01)
+    long_cyq = compute_cyq_for_timeframe(df, TIMEFRAME_SPECS[0])
+    short_cyq = compute_cyq_for_timeframe(df, TIMEFRAME_SPECS[2])
+    assert max(long_cyq.latest.bins) < 10.0
+    assert max(short_cyq.latest.bins) < 15.0
+    assert long_cyq.latest.avg_cost > 5.5
+    # Short (trailing 90d newly formed) average cost must sit near the recent 90d prices
+    recent_90_mean = float(df.tail(90)["close"].mean())
+    assert abs(short_cyq.latest.avg_cost - recent_90_mean) < 0.8
+
+
+def test_cyq_clean_rally_after_2y_base_not_misclassified_as_distributing():
+    # Regression #2: 2-year flat base at 10 -> 60-day strong rally to 20 at 3% turnover
+    # is a healthy/locked breakout rally, NOT top distribution!
+    closes = [10.0] * 480 + list(np.linspace(10.0, 20.0, 60))
+    df = _make_ohlcv(closes, turnover_pct=3.0, spread=0.015)
+    long_cyq = compute_cyq_for_timeframe(df, TIMEFRAME_SPECS[0])
+    mid_cyq = compute_cyq_for_timeframe(df, TIMEFRAME_SPECS[1])
+    assert long_cyq.migration.status != "distributing"
+    assert mid_cyq.migration.status != "distributing"

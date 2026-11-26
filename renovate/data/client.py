@@ -1,0 +1,692 @@
+"""Direct-HTTP A-share market data client with Eastmoney throttling & PIT safety.
+
+Design principles inherited and refined from TradingAgents-astock:
+1. Strict A-share code validation (6-digit SH/SZ/BJ incl. 920xxx; rejects HK/US).
+2. Point-in-time (PIT) protection: historical `as_of_date` strictly truncates
+   K-lines, dragon-tiger, holder records, and labels live-only quotes clearly.
+3. Eastmoney anti-ban throttle (serialized minimum interval + jitter + Keep-Alive).
+4. Multi-source resilience: Eastmoney push2his (with native turnover_rate) ->
+   Tencent fqkline (with estimated turnover fallback) -> Sina K-line fallback.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import random
+import re
+import threading
+import time
+from datetime import date, datetime, timedelta
+from typing import Any
+
+import pandas as pd
+import requests
+
+from renovate.config import AppConfig, market_today
+from renovate.data.cache import SqliteTTLCache
+from renovate.data.models import (
+    DragonTigerRecord,
+    HolderRecord,
+    LockupRecord,
+    QuoteSnapshot,
+    SearchResult,
+    StockExtras,
+)
+
+logger = logging.getLogger(__name__)
+
+_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+_EM_DATACENTER_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+_EM_UT = "fa5fd1943c7b386f172d6893dbfba10b"
+
+# Major A-share indices for Market Weather Station
+MAJOR_INDICES: tuple[tuple[str, str, str, str], ...] = (
+    # (code, name, tencent_symbol, em_secid)
+    ("000001", "上证指数", "sh000001", "1.000001"),
+    ("000300", "沪深300", "sh000300", "1.000300"),
+    ("000852", "中证1000", "sh000852", "1.000852"),
+    ("399006", "创业板指", "sz399006", "0.399006"),
+)
+
+
+def get_market_prefix(code: str) -> str:
+    """Return 'sh' / 'sz' / 'bj' for a 6-digit A-share code (920xxx -> bj)."""
+    if code.startswith(("92", "8", "4")):
+        return "bj"
+    if code.startswith(("6", "9")):
+        return "sh"
+    return "sz"
+
+
+def get_em_secid(code: str) -> str:
+    """Return Eastmoney secid ('1.600519' for SH, '0.000001' for SZ/BJ)."""
+    prefix = get_market_prefix(code)
+    market_num = "1" if prefix == "sh" else "0"
+    return f"{market_num}.{code}"
+
+
+def normalize_a_share_code(raw: str) -> str:
+    """Normalize and validate an A-share 6-digit code; reject HK/US tickers."""
+    cleaned = raw.strip().upper()
+    if not cleaned:
+        raise ValueError("请输入 6 位 A 股代码或中文股票名称（如 600519 / 贵州茅台）。")
+
+    if cleaned.endswith(".HK"):
+        raise ValueError(f"'{raw}' 是港股代码，本助手专注 A 股（6 位数字代码，如 600519）。")
+
+    for suffix in (".SH", ".SZ", ".BJ"):
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)]
+            break
+    for prefix in ("SH", "SZ", "BJ"):
+        if cleaned.startswith(prefix) and cleaned[len(prefix) :].isdigit():
+            cleaned = cleaned[len(prefix) :]
+            break
+
+    if cleaned.isdigit() and len(cleaned) == 6:
+        return cleaned
+    if cleaned.isdigit() and len(cleaned) in (4, 5):
+        raise ValueError(f"'{raw}' 看起来是港股代码，本助手仅支持 A 股 6 位代码。")
+    raise ValueError(f"'{raw}' 不是有效的 A 股 6 位代码。")
+
+
+def is_historical_date(as_of_date: str | None) -> bool:
+    """True when `as_of_date` is strictly before China A-share market today."""
+    if not as_of_date:
+        return False
+    try:
+        parsed = datetime.strptime(as_of_date[:10], "%Y-%m-%d").date()
+        return parsed < market_today()
+    except ValueError as exc:
+        raise ValueError(f"日期格式错误: '{as_of_date}'，请使用 YYYY-MM-DD。") from exc
+
+
+def parse_as_of_date(as_of_date: str | None) -> str:
+    """Validate and normalize `as_of_date` to YYYY-MM-DD (defaults to market today)."""
+    if not as_of_date:
+        return market_today().strftime("%Y-%m-%d")
+    parsed = datetime.strptime(as_of_date.strip()[:10], "%Y-%m-%d").date()
+    today = market_today()
+    if parsed > today:
+        return today.strftime("%Y-%m-%d")
+    return parsed.strftime("%Y-%m-%d")
+
+
+class AShareDataClient:
+    """Resilient direct-HTTP A-share data client with SQLite TTL caching."""
+
+    def __init__(self, config: AppConfig | None = None) -> None:
+        self.config = config or AppConfig.from_env()
+        self.cache = SqliteTTLCache(self.config.cache_db_path)
+        self._session = requests.Session()
+        self._session.headers.update({"User-Agent": _UA})
+        self._em_lock = threading.Lock()
+        self._em_last_call = 0.0
+
+    def _em_get(
+        self,
+        url: str,
+        params: dict[str, Any] | None = None,
+        timeout: float = 12.0,
+    ) -> requests.Response:
+        """Throttled Eastmoney GET with Referer & Keep-Alive to prevent IP bans."""
+        with self._em_lock:
+            elapsed = time.time() - self._em_last_call
+            wait = self.config.em_min_interval - elapsed
+            if wait > 0:
+                time.sleep(wait + random.uniform(0.05, 0.2))
+            try:
+                resp = self._session.get(
+                    url,
+                    params=params,
+                    headers={"User-Agent": _UA, "Referer": "https://quote.eastmoney.com/"},
+                    timeout=timeout,
+                )
+                resp.raise_for_status()
+                return resp
+            finally:
+                self._em_last_call = time.time()
+
+    # ------------------------------------------------------------------
+    # Stock name search & ticker resolution
+    # ------------------------------------------------------------------
+
+    def search_stocks(self, query: str, limit: int = 8) -> list[SearchResult]:
+        """Search A-share stocks by Chinese name, pinyin, or code via Sina Suggest."""
+        q = query.strip()
+        if not q:
+            return []
+        cache_key = f"search:{q.lower()}"
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return [SearchResult(**item) for item in cached[:limit]]
+
+        results: list[SearchResult] = []
+        try:
+            url = f"https://suggest3.sinajs.cn/suggest/type=11,12,13,14,15&key={requests.utils.quote(q)}"
+            resp = self._session.get(url, headers={"Referer": "https://finance.sina.com.cn/"}, timeout=8)
+            resp.encoding = "gbk"
+            match = re.search(r'"([^"]*)"', resp.text)
+            if match and match.group(1):
+                for entry in match.group(1).split(";"):
+                    parts = entry.split(",")
+                    if len(parts) < 5:
+                        continue
+                    code = parts[2].strip()
+                    name = parts[4].strip()
+                    sym = parts[3].strip().lower()
+                    if not (code.isdigit() and len(code) == 6):
+                        continue
+                    if not sym.startswith(("sh", "sz", "bj")):
+                        continue
+                    # Filter out funds/bonds on SH/SZ where code starts with 5/1/2
+                    if code[0] not in ("0", "3", "6", "8", "4", "9"):
+                        continue
+                    if code.startswith(("900", "200")):
+                        continue
+                    market = sym[:2].upper()
+                    results.append(SearchResult(code=code, name=name, market=market))
+        except Exception as exc:
+            logger.warning("Sina stock suggest failed for '%s': %s", q, exc)
+
+        if results:
+            self.cache.set(cache_key, [r.model_dump() for r in results], ttl_seconds=3600 * 12)
+        return results[:limit]
+
+    def resolve_ticker(self, user_input: str) -> tuple[str, str]:
+        """Resolve 6-digit code or Chinese stock name -> (code, display_name)."""
+        text = user_input.strip()
+        if not text:
+            raise ValueError("请输入 A 股代码或股票名称。")
+
+        has_non_ascii = any(ord(ch) > 127 for ch in text)
+        if not has_non_ascii:
+            code = normalize_a_share_code(text)
+            quote = self.fetch_quote(code)
+            return code, quote.name if quote and quote.name else code
+
+        matches = self.search_stocks(text, limit=10)
+        if not matches:
+            raise ValueError(f"找不到 A 股 '{text}'，请检查名称或直接输入 6 位股票代码。")
+
+        exact = [m for m in matches if m.name.replace(" ", "") == text.replace(" ", "")]
+        if exact:
+            return exact[0].code, exact[0].name
+        return matches[0].code, matches[0].name
+
+    # ------------------------------------------------------------------
+    # Real-time quote (Tencent Finance)
+    # ------------------------------------------------------------------
+
+    def fetch_quote(self, code: str, as_of_date: str | None = None) -> QuoteSnapshot:
+        """Fetch quote snapshot from Tencent Finance (cached briefly)."""
+        hist = is_historical_date(as_of_date)
+        cache_key = f"quote:{code}"
+        data = self.cache.get(cache_key)
+        if data is None:
+            prefixed = f"{get_market_prefix(code)}{code}"
+            try:
+                resp = self._session.get(f"https://qt.gtimg.cn/q={prefixed}", timeout=8)
+                resp.encoding = "gbk"
+                line = resp.text.strip()
+                if '"' in line:
+                    vals = line.split('"')[1].split("~")
+                    if len(vals) >= 50:
+                        data = {
+                            "code": code,
+                            "name": vals[1].strip() or code,
+                            "price": self._safe_float(vals[3]),
+                            "last_close": self._safe_float(vals[4]),
+                            "open": self._safe_float(vals[5]),
+                            "change_pct": self._safe_float(vals[32]),
+                            "high": self._safe_float(vals[33]),
+                            "low": self._safe_float(vals[34]),
+                            "turnover_pct": self._safe_float(vals[38]),
+                            "pe_ttm": self._safe_float(vals[39]),
+                            "mcap_yi": self._safe_float(vals[44]),
+                            "float_mcap_yi": self._safe_float(vals[45]),
+                            "pb": self._safe_float(vals[46]),
+                        }
+                        self.cache.set(cache_key, data, ttl_seconds=60)
+            except Exception as exc:
+                logger.warning("Tencent quote failed for %s: %s", code, exc)
+
+        if data is None:
+            data = {"code": code, "name": code, "price": 0.0}
+
+        warning = None
+        if hist and as_of_date:
+            warning = (
+                f"历史复盘模式（截至 {as_of_date}）：PE/PB 与总市值仅作当前参考快照；"
+                "K 线、筹码分布与所有红绿灯规则已严格按该日截断（无未来信号泄露），"
+                "但前复权绝对价位含复盘日后的分红除权折算，百分比与筹码形态口径准确。"
+            )
+        return QuoteSnapshot(
+            **data,
+            is_historical_snapshot=hist,
+            snapshot_warning=warning,
+        )
+
+    # ------------------------------------------------------------------
+    # Historical OHLCV + Turnover Rate (3-5 years for Multi-Timeframe CYQ)
+    # ------------------------------------------------------------------
+
+    def fetch_daily_kline(
+        self,
+        code: str,
+        as_of_date: str | None = None,
+        years: int = 4,
+        is_index: bool = False,
+        tencent_symbol: str | None = None,
+        em_secid: str | None = None,
+    ) -> tuple[pd.DataFrame, bool]:
+        """Fetch forward-adjusted daily OHLCV + turnover_pct up to `as_of_date`.
+
+        Returns:
+            (df, turnover_estimated)
+            Columns: date, open, high, low, close, volume, amount, pct_chg, turnover_pct
+        """
+        cutoff = parse_as_of_date(as_of_date)
+        hist = is_historical_date(cutoff)
+        cache_key = f"kline:{'idx:' if is_index else ''}{code}:{cutoff if hist else 'latest'}:{years}y"
+        cached = self.cache.get(cache_key)
+        turnover_estimated = False
+
+        if cached is not None:
+            df = pd.DataFrame(cached["rows"])
+            turnover_estimated = bool(cached.get("turnover_estimated", False))
+        else:
+            df = pd.DataFrame()
+            end_str = cutoff.replace("-", "") if hist else "20500101"
+            # Primary: Eastmoney push2his (gives exact forward-adjusted OHLCV + real daily turnover_pct!)
+            try:
+                secid = em_secid or get_em_secid(code)
+                df = self._fetch_em_kline(secid=secid, limit=years * 260, end_date_yyyymmdd=end_str)
+            except Exception as exc:
+                logger.warning("Eastmoney kline failed for %s: %s", code, exc)
+
+            # Fallback: Tencent fqkline (extremely reliable, forward-adjusted)
+            if df.empty:
+                try:
+                    sym = tencent_symbol or f"{get_market_prefix(code)}{code}"
+                    anchor_d = datetime.strptime(cutoff, "%Y-%m-%d").date() if hist else market_today()
+                    df = self._fetch_tencent_kline(sym=sym, years=years, end_date=anchor_d)
+                    if not df.empty and not is_index:
+                        df, turnover_estimated = self._estimate_turnover_from_quote(code, df)
+                except Exception as exc:
+                    logger.warning("Tencent kline failed for %s: %s", code, exc)
+
+            if not df.empty:
+                self.cache.set(
+                    cache_key,
+                    {
+                        "rows": df.to_dict(orient="records"),
+                        "turnover_estimated": turnover_estimated,
+                    },
+                    ttl_seconds=1800,
+                )
+
+        if df.empty:
+            return df, turnover_estimated
+
+        # Strict point-in-time truncation (zero look-ahead!)
+        df = df[df["date"] <= cutoff].copy()
+        df = df.sort_values("date").drop_duplicates(subset=["date"], keep="last").reset_index(drop=True)
+        return df, turnover_estimated
+
+    def _fetch_em_kline(self, secid: str, limit: int = 1000, end_date_yyyymmdd: str = "20500101") -> pd.DataFrame:
+        resp = self._em_get(
+            "https://push2his.eastmoney.com/api/qt/stock/kline/get",
+            params={
+                "secid": secid,
+                "fields1": "f1,f2,f3,f4,f5,f6",
+                "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
+                "klt": "101",  # daily
+                "fqt": "1",  # forward adjusted (前复权)
+                "end": end_date_yyyymmdd,
+                "lmt": str(limit),
+                "ut": _EM_UT,
+            },
+            timeout=12.0,
+        )
+        payload = resp.json()
+        klines = (payload.get("data") or {}).get("klines") or []
+        if not klines:
+            return pd.DataFrame()
+
+        rows = []
+        for row_str in klines:
+            parts = row_str.split(",")
+            if len(parts) < 11:
+                continue
+            rows.append(
+                {
+                    "date": parts[0],
+                    "open": self._safe_float(parts[1]),
+                    "close": self._safe_float(parts[2]),
+                    "high": self._safe_float(parts[3]),
+                    "low": self._safe_float(parts[4]),
+                    "volume": self._safe_float(parts[5]),  # 手 (100 shares)
+                    "amount": self._safe_float(parts[6]),  # 元
+                    "pct_chg": self._safe_float(parts[8]),
+                    "turnover_pct": self._safe_float(parts[10]),
+                }
+            )
+        return pd.DataFrame(rows)
+
+    def _fetch_tencent_kline(self, sym: str, years: int = 4, end_date: date | None = None) -> pd.DataFrame:
+        end_d = end_date or market_today()
+        start_d = end_d - timedelta(days=years * 366)
+        # Tencent returns up to ~640 bars per request; chunk by 2-year windows to get full 4 years
+        all_rows: list[dict[str, Any]] = []
+        cursor = start_d
+        while cursor < end_d:
+            chunk_end = min(end_d, cursor + timedelta(days=730))
+            resp = self._session.get(
+                "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+                params={
+                    "param": f"{sym},day,{cursor.strftime('%Y-%m-%d')},{chunk_end.strftime('%Y-%m-%d')},640,qfq"
+                },
+                timeout=12.0,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            stock_node = (payload.get("data") or {}).get(sym) or {}
+            bars = stock_node.get("qfqday") or stock_node.get("day") or []
+            for bar in bars:
+                if len(bar) < 6:
+                    continue
+                all_rows.append(
+                    {
+                        "date": str(bar[0])[:10],
+                        "open": self._safe_float(bar[1]),
+                        "close": self._safe_float(bar[2]),
+                        "high": self._safe_float(bar[3]),
+                        "low": self._safe_float(bar[4]),
+                        "volume": self._safe_float(bar[5]),
+                        "amount": 0.0,
+                        "pct_chg": 0.0,
+                        "turnover_pct": 0.0,
+                    }
+                )
+            cursor = chunk_end + timedelta(days=1)
+
+        if not all_rows:
+            return pd.DataFrame()
+        df = pd.DataFrame(all_rows).drop_duplicates(subset=["date"], keep="last").sort_values("date").reset_index(drop=True)
+        df["pct_chg"] = df["close"].pct_change().fillna(0.0) * 100.0
+        return df
+
+    def _estimate_turnover_from_quote(self, code: str, df: pd.DataFrame) -> tuple[pd.DataFrame, bool]:
+        """Fallback daily turnover estimation when primary source is unavailable."""
+        quote = self.fetch_quote(code)
+        df = df.copy()
+        if quote.float_mcap_yi > 0 and quote.price > 0:
+            float_shares = (quote.float_mcap_yi * 1e8) / quote.price
+            # Tencent volume is in 手 (100 shares)
+            est = (df["volume"] * 100.0 / max(float_shares, 1.0)) * 100.0
+            df["turnover_pct"] = est.clip(lower=0.05, upper=80.0)
+        else:
+            df["turnover_pct"] = 2.0
+        return df, True
+
+    # ------------------------------------------------------------------
+    # Market Breadth & Live Indices Snapshot
+    # ------------------------------------------------------------------
+
+    def fetch_market_breadth_snapshot(self) -> dict[str, Any]:
+        """Fetch live advancing/declining counts and turnover from Eastmoney indices."""
+        cache_key = "market:breadth_snapshot"
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        result = {
+            "advancing": 0,
+            "declining": 0,
+            "flat": 0,
+            "total_amount_yi": 0.0,
+            "index_amounts_yi": {},
+        }
+        try:
+            secids = "1.000001,0.399001,1.000300,0.399006,1.000852"
+            resp = self._em_get(
+                "https://push2.eastmoney.com/api/qt/ulist.np/get",
+                params={
+                    "fltt": "2",
+                    "secids": secids,
+                    "fields": "f12,f14,f2,f3,f4,f6,f104,f105,f106",
+                    "ut": _EM_UT,
+                },
+                timeout=10.0,
+            )
+            diff = (resp.json().get("data") or {}).get("diff") or []
+            sh_sz_adv = 0
+            sh_sz_dec = 0
+            sh_sz_flat = 0
+            sh_sz_amt = 0.0
+            for item in diff:
+                code = str(item.get("f12", ""))
+                amt_yi = self._safe_float(item.get("f6")) / 1e8
+                result["index_amounts_yi"][code] = round(amt_yi, 2)
+                if code in ("000001", "399001"):
+                    sh_sz_adv += int(self._safe_float(item.get("f104")))
+                    sh_sz_dec += int(self._safe_float(item.get("f105")))
+                    sh_sz_flat += int(self._safe_float(item.get("f106")))
+                    sh_sz_amt += amt_yi
+            result["advancing"] = sh_sz_adv
+            result["declining"] = sh_sz_dec
+            result["flat"] = sh_sz_flat
+            result["total_amount_yi"] = round(sh_sz_amt, 1)
+            self.cache.set(cache_key, result, ttl_seconds=120)
+        except Exception as exc:
+            logger.warning("Eastmoney market breadth failed: %s", exc)
+        return result
+
+    # ------------------------------------------------------------------
+    # Extras: Holder Count, Lockup Expiry, Dragon-Tiger Board, Fund Flow
+    # ------------------------------------------------------------------
+
+    def fetch_stock_extras(self, code: str, as_of_date: str | None = None) -> StockExtras:
+        """Fetch A-share chip-adjacent risk data (holders, lockups, dragon-tiger, fund flow)."""
+        cutoff = parse_as_of_date(as_of_date)
+        hist = is_historical_date(cutoff)
+        cache_key = f"extras:{code}:{cutoff}"
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return StockExtras(**cached)
+
+        warnings: list[str] = []
+        holders = self._fetch_holder_count(code, cutoff, warnings)
+        lockups = self._fetch_lockups(code, cutoff, warnings)
+        dragon_tiger = self._fetch_dragon_tiger(code, cutoff, warnings)
+        ff_5d, ff_today = self._fetch_fund_flow(code, cutoff, hist, warnings)
+
+        extras = StockExtras(
+            holders=holders,
+            lockups=lockups,
+            dragon_tiger=dragon_tiger,
+            fund_flow_5d_net_wan=ff_5d,
+            fund_flow_today_net_wan=ff_today,
+            data_warnings=warnings,
+        )
+        self.cache.set(cache_key, extras.model_dump(), ttl_seconds=3600)
+        return extras
+
+    def _fetch_holder_count(self, code: str, cutoff: str, warnings: list[str]) -> list[HolderRecord]:
+        try:
+            resp = self._em_get(
+                _EM_DATACENTER_URL,
+                params={
+                    "reportName": "RPT_HOLDERNUM_DET",
+                    "columns": "SECURITY_CODE,END_DATE,HOLD_NOTICE_DATE,HOLDER_NUM,HOLDER_NUM_RATIO",
+                    "filter": f'(SECURITY_CODE="{code}")',
+                    "pageNumber": "1",
+                    "pageSize": "12",
+                    "sortColumns": "END_DATE",
+                    "sortTypes": "-1",
+                    "source": "WEB",
+                    "client": "WEB",
+                },
+            )
+            rows = (resp.json().get("result") or {}).get("data") or []
+            records: list[HolderRecord] = []
+            for r in rows:
+                notice_date = str(r.get("HOLD_NOTICE_DATE") or r.get("END_DATE") or "")[:10]
+                end_date = str(r.get("END_DATE") or "")[:10]
+                # PIT filter: only include holder counts already disclosed by `cutoff`
+                if notice_date and notice_date > cutoff:
+                    continue
+                holder_num = int(self._safe_float(r.get("HOLDER_NUM")))
+                if holder_num <= 0:
+                    continue
+                ratio = r.get("HOLDER_NUM_RATIO")
+                records.append(
+                    HolderRecord(
+                        end_date=end_date,
+                        holder_num=holder_num,
+                        change_pct=round(float(ratio), 2) if ratio is not None else None,
+                    )
+                )
+            return records[:6]
+        except Exception as exc:
+            logger.warning("Holder count fetch failed for %s: %s", code, exc)
+            warnings.append("股东户数数据暂时不可用")
+            return []
+
+    def _fetch_lockups(self, code: str, cutoff: str, warnings: list[str]) -> list[LockupRecord]:
+        try:
+            resp = self._em_get(
+                _EM_DATACENTER_URL,
+                params={
+                    "reportName": "RPT_LIFT_STAGE",
+                    "columns": "SECURITY_CODE,FREE_DATE,CURRENT_FREE_SHARES,FREE_RATIO,TOTAL_RATIO,FREE_SHARES_TYPE",
+                    "filter": f'(SECURITY_CODE="{code}")',
+                    "pageNumber": "1",
+                    "pageSize": "15",
+                    "sortColumns": "FREE_DATE",
+                    "sortTypes": "-1",
+                    "source": "WEB",
+                    "client": "WEB",
+                },
+            )
+            rows = (resp.json().get("result") or {}).get("data") or []
+            cutoff_dt = datetime.strptime(cutoff, "%Y-%m-%d").date()
+            window_start = (cutoff_dt - timedelta(days=30)).strftime("%Y-%m-%d")
+            window_end = (cutoff_dt + timedelta(days=90)).strftime("%Y-%m-%d")
+            records: list[LockupRecord] = []
+            for r in rows:
+                fdate = str(r.get("FREE_DATE") or "")[:10]
+                if not fdate or not (window_start <= fdate <= window_end):
+                    continue
+                # Eastmoney RPT_LIFT_STAGE schema:
+                # - CURRENT_FREE_SHARES: unlocked shares in 万股
+                # - FREE_RATIO: decimal ratio (unlocked / float shares, e.g. 0.05 == 5.0%)
+                shares_wan = round(self._safe_float(r.get("CURRENT_FREE_SHARES")), 2)
+                ratio = r.get("FREE_RATIO")
+                records.append(
+                    LockupRecord(
+                        free_date=fdate,
+                        free_shares_wan=shares_wan,
+                        free_ratio_pct=round(float(ratio) * 100.0, 2) if ratio is not None else None,
+                        share_type=str(r.get("FREE_SHARES_TYPE") or ""),
+                    )
+                )
+            return sorted(records, key=lambda x: x.free_date)
+        except Exception as exc:
+            logger.warning("Lockup fetch failed for %s: %s", code, exc)
+            warnings.append("限售解禁数据暂时不可用")
+            return []
+
+    def _fetch_dragon_tiger(self, code: str, cutoff: str, warnings: list[str]) -> list[DragonTigerRecord]:
+        try:
+            resp = self._em_get(
+                _EM_DATACENTER_URL,
+                params={
+                    "reportName": "RPT_DAILYBILLBOARD_DETAILSNEW",
+                    "columns": "SECURITY_CODE,TRADE_DATE,EXPLANATION,BILLBOARD_NET_AMT,BILLBOARD_BUY_AMT,BILLBOARD_SELL_AMT",
+                    "filter": f'(SECURITY_CODE="{code}")',
+                    "pageNumber": "1",
+                    "pageSize": "10",
+                    "sortColumns": "TRADE_DATE",
+                    "sortTypes": "-1",
+                    "source": "WEB",
+                    "client": "WEB",
+                },
+            )
+            rows = (resp.json().get("result") or {}).get("data") or []
+            cutoff_dt = datetime.strptime(cutoff, "%Y-%m-%d").date()
+            since = (cutoff_dt - timedelta(days=45)).strftime("%Y-%m-%d")
+            records: list[DragonTigerRecord] = []
+            for r in rows:
+                tdate = str(r.get("TRADE_DATE") or "")[:10]
+                if not tdate or tdate > cutoff or tdate < since:
+                    continue
+                records.append(
+                    DragonTigerRecord(
+                        trade_date=tdate,
+                        reason=str(r.get("EXPLANATION") or ""),
+                        net_buy_wan=round(self._safe_float(r.get("BILLBOARD_NET_AMT")) / 1e4, 1),
+                        buy_wan=round(self._safe_float(r.get("BILLBOARD_BUY_AMT")) / 1e4, 1),
+                        sell_wan=round(self._safe_float(r.get("BILLBOARD_SELL_AMT")) / 1e4, 1),
+                    )
+                )
+            return records[:5]
+        except Exception as exc:
+            logger.warning("Dragon-tiger fetch failed for %s: %s", code, exc)
+            warnings.append("龙虎榜数据暂时不可用")
+            return []
+
+    def _fetch_fund_flow(
+        self,
+        code: str,
+        cutoff: str,
+        is_hist: bool,
+        warnings: list[str],
+    ) -> tuple[float | None, float | None]:
+        try:
+            resp = self._em_get(
+                "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get",
+                params={
+                    "lmt": "60",
+                    "klt": "101",
+                    "secid": get_em_secid(code),
+                    "fields1": "f1,f2,f3,f7",
+                    "fields2": "f51,f52,f53,f54,f55,f56",
+                    "ut": _EM_UT,
+                },
+                timeout=10.0,
+            )
+            klines = (resp.json().get("data") or {}).get("klines") or []
+            filtered = []
+            for line in klines:
+                parts = line.split(",")
+                if len(parts) < 2:
+                    continue
+                d = parts[0][:10]
+                if d <= cutoff:
+                    filtered.append((d, self._safe_float(parts[1]) / 1e4))  # 万元
+            if not filtered:
+                return None, None
+            last_5 = filtered[-5:]
+            net_5d = round(sum(v for _, v in last_5), 1)
+            today_val = round(filtered[-1][1], 1) if (not is_hist or filtered[-1][0] == cutoff) else None
+            return net_5d, today_val
+        except Exception as exc:
+            logger.warning("Fund flow fetch failed for %s: %s", code, exc)
+            warnings.append("主力资金流数据暂时不可用")
+            return None, None
+
+    @staticmethod
+    def _safe_float(val: Any, default: float = 0.0) -> float:
+        if val is None or val == "" or val == "-":
+            return default
+        try:
+            f = float(val)
+            return default if (pd.isna(f) or not pd.notna(f)) else f
+        except (TypeError, ValueError):
+            return default
