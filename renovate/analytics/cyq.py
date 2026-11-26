@@ -30,15 +30,25 @@ from renovate.data.models import (
 
 @dataclass(frozen=True)
 class TimeframeSpec:
-    key: Literal["long", "mid", "short"]
+    key: Literal["ultra", "long", "mid", "short"]
     label: str
     window_bars: int
     decay_factor: float
     migration_lookback: int
     trailing_only: bool = False  # True = Tongdaxin-style trailing-N-day newly formed chips
+    weekly_snapshots: bool = False  # True = emit 1 snapshot per week (last trading day of week) for 5Y scrubbing
 
 
 TIMEFRAME_SPECS: tuple[TimeframeSpec, ...] = (
+    TimeframeSpec(
+        key="ultra",
+        label="超长周期 · 5年大周期",
+        window_bars=1250,
+        decay_factor=0.50,
+        migration_lookback=120,
+        trailing_only=False,
+        weekly_snapshots=True,
+    ),
     TimeframeSpec(
         key="long",
         label="长周期 · 月线级(3年)",
@@ -67,6 +77,7 @@ TIMEFRAME_SPECS: tuple[TimeframeSpec, ...] = (
 
 _NUM_BINS = 160
 _HISTORY_SCRUB_BARS = 180
+_WEEKLY_SCRUB_WEEKS = 265
 
 
 def _triangular_deposit(
@@ -364,6 +375,18 @@ def compute_cyq_for_timeframe(
     final_norm = np.full(_NUM_BINS, 1.0 / _NUM_BINS, dtype=np.float64)
 
     if not spec.trailing_only:
+        # For 5Y weekly mode, mark the last trading day of each ISO week so every
+        # weekly K-line bar has an exact matching CYQ snapshot with zero look-ahead.
+        week_end_indices: set[int] = set()
+        if spec.weekly_snapshots:
+            iso_keys = [
+                pd.Timestamp(str(d)[:10]).isocalendar()[:2]
+                for d in full["date"]
+            ]
+            for i in range(n):
+                if i == n - 1 or iso_keys[i] != iso_keys[i + 1]:
+                    week_end_indices.add(i)
+
         # Full-history accumulation from bar 0 with zero bar-0 seed bias
         dist = np.zeros(_NUM_BINS, dtype=np.float64)
         for i in range(n):
@@ -379,7 +402,9 @@ def compute_cyq_for_timeframe(
             norm_dist = (dist / s) if s > 0 else day_dist
             if i == mig_idx:
                 prev_dist_for_migration = norm_dist.copy()
-            if i >= scrub_start:
+
+            should_emit = (i in week_end_indices) if spec.weekly_snapshots else (i >= scrub_start)
+            if should_emit:
                 snapshots.append(
                     _summarize_distribution(
                         date_str=str(row["date"])[:10],
@@ -390,6 +415,9 @@ def compute_cyq_for_timeframe(
                 )
             if i == n - 1:
                 final_norm = norm_dist
+
+        if spec.weekly_snapshots and len(snapshots) > _WEEKLY_SCRUB_WEEKS:
+            snapshots = snapshots[-_WEEKLY_SCRUB_WEEKS:]
     else:
         # Tongdaxin-style short-term active chips: exact surviving chips formed
         # ONLY during the trailing `spec.window_bars` trading days ending at bar i.

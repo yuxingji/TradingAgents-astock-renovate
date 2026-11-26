@@ -83,7 +83,10 @@ def test_health_index_and_analyze_endpoints(tmp_path: Path):
     assert r_analyze.status_code == 200
     body = r_analyze.json()
     assert body["code"] == "600519"
-    assert set(body["cyq"].keys()) == {"long", "mid", "short"}
+    assert set(body["cyq"].keys()) == {"ultra", "long", "mid", "short"}
+    assert len(body["kline_weekly"]) > 0
+    ultra_dates = {s["date"] for s in body["cyq"]["ultra"]["history_snapshots"]}
+    assert all(w["date"] in ultra_dates for w in body["kline_weekly"])
     assert body["risk"]["position_assessment"]["holding_status"] == "holding"
 
     # Reject non-A-share ticker

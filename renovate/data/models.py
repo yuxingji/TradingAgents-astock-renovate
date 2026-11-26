@@ -131,7 +131,7 @@ class CyqSnapshot(BaseModel):
 
 
 class CyqTimeframeResult(BaseModel):
-    key: Literal["long", "mid", "short"]
+    key: Literal["ultra", "long", "mid", "short"]
     label: str
     window_bars: int
     decay_factor: float
@@ -195,6 +195,7 @@ class AnalysisResponse(BaseModel):
     market_weather: MarketWeather
     extras: StockExtras
     kline: list[dict]
+    kline_weekly: list[dict] = Field(default_factory=list)
     cyq: dict[str, CyqTimeframeResult]
     risk: RiskDashboard
     llm_configured: bool

@@ -229,7 +229,11 @@ function renderDualCharts() {
 
   const tfData = data.cyq[state.activeTf] || data.cyq.long;
   const colors = getThemeColors();
-  const kline = data.kline;
+  const isWeeklyMode = state.activeTf === "ultra" && Array.isArray(data.kline_weekly) && data.kline_weekly.length > 0;
+  const kline = isWeeklyMode ? data.kline_weekly : data.kline;
+  const kSeriesName = isWeeklyMode ? "5年周K" : "K线";
+  const ma20Name = isWeeklyMode ? "20周线" : "MA20";
+  const ma60Name = isWeeklyMode ? "60周线" : "MA60";
 
   // Map date -> CYQ snapshot for O(1) hover scrubbing
   const snapByDate = new Map();
@@ -303,15 +307,15 @@ function renderDualCharts() {
         borderColor: colors.grid,
         textStyle: { color: colors.text, fontSize: 12 },
         formatter: (params) => {
-          const kItem = params.find((p) => p.seriesName === "K线");
+          const kItem = params.find((p) => p.seriesName === kSeriesName);
           if (!kItem) return "";
           const row = kline[kItem.dataIndex];
           if (!row) return "";
           return [
-            `<strong>${row.date}</strong>`,
+            `<strong>${row.date}${isWeeklyMode ? "（周K收盘）" : ""}</strong>`,
             `开 ${row.open} · 高 ${row.high} · 低 ${row.low} · 收 <b>${row.close}</b>`,
-            `涨跌 <span style="color:${row.pct_chg >= 0 ? colors.up : colors.down}">${row.pct_chg >= 0 ? "+" : ""}${row.pct_chg}%</span> · 换手 ${row.turnover_pct}%`,
-            `MA20 ${row.ma20} · MA60 ${row.ma60}`,
+            `涨跌 <span style="color:${row.pct_chg >= 0 ? colors.up : colors.down}">${row.pct_chg >= 0 ? "+" : ""}${row.pct_chg}%</span> · ${isWeeklyMode ? "周" : ""}换手 ${row.turnover_pct}%`,
+            `${ma20Name} ${row.ma20} · ${ma60Name} ${row.ma60}`,
           ].join("<br/>");
         },
       },
@@ -319,7 +323,7 @@ function renderDualCharts() {
         top: 6,
         left: 8,
         textStyle: { color: colors.muted, fontSize: 12 },
-        data: ["K线", "MA20", "MA60"],
+        data: [kSeriesName, ma20Name, ma60Name],
       },
       axisPointer: { link: [{ xAxisIndex: "all" }] },
       grid: [
@@ -358,12 +362,12 @@ function renderDualCharts() {
         },
       ],
       dataZoom: [
-        { type: "inside", xAxisIndex: [0, 1], start: 20, end: 100 },
-        { type: "slider", xAxisIndex: [0, 1], bottom: 4, height: 18, start: 20, end: 100 },
+        { type: "inside", xAxisIndex: [0, 1], start: isWeeklyMode ? 0 : 20, end: 100 },
+        { type: "slider", xAxisIndex: [0, 1], bottom: 4, height: 18, start: isWeeklyMode ? 0 : 20, end: 100 },
       ],
       series: [
         {
-          name: "K线",
+          name: kSeriesName,
           type: "candlestick",
           data: ohlc,
           itemStyle: {
@@ -375,14 +379,14 @@ function renderDualCharts() {
           markLine: { symbol: "none", silent: true, data: markLines },
         },
         {
-          name: "MA20",
+          name: ma20Name,
           type: "line",
           data: ma20,
           showSymbol: false,
           lineStyle: { color: "#f59e0b", width: 1.5 },
         },
         {
-          name: "MA60",
+          name: ma60Name,
           type: "line",
           data: ma60,
           showSymbol: false,

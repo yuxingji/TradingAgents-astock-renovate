@@ -32,6 +32,48 @@ logger = logging.getLogger(__name__)
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
 
+def _build_weekly_kline(df, max_weeks: int = 265) -> list[dict]:
+    """Resample PIT-truncated daily OHLCV into ISO-week bars keyed by each week's last trading date."""
+    if df is None or df.empty:
+        return []
+    import pandas as pd
+
+    tmp = df.copy()
+    iso = pd.to_datetime(tmp["date"]).dt.isocalendar()
+    tmp["_wk"] = iso.year.astype(str) + "-W" + iso.week.astype(str).str.zfill(2)
+    weekly = (
+        tmp.groupby("_wk", sort=False)
+        .agg(
+            date=("date", "last"),
+            open=("open", "first"),
+            high=("high", "max"),
+            low=("low", "min"),
+            close=("close", "last"),
+            volume=("volume", "sum"),
+            turnover_pct=("turnover_pct", "sum"),
+        )
+        .reset_index(drop=True)
+    )
+    weekly["pct_chg"] = (weekly["close"].pct_change().fillna(0.0) * 100.0).round(2)
+    weekly["ma20"] = weekly["close"].rolling(20, min_periods=1).mean().round(2)
+    weekly["ma60"] = weekly["close"].rolling(60, min_periods=1).mean().round(2)
+    return [
+        {
+            "date": str(r["date"])[:10],
+            "open": round(float(r["open"]), 2),
+            "close": round(float(r["close"]), 2),
+            "low": round(float(r["low"]), 2),
+            "high": round(float(r["high"]), 2),
+            "volume": round(float(r["volume"]), 1),
+            "pct_chg": round(float(r["pct_chg"]), 2),
+            "turnover_pct": round(float(r["turnover_pct"]), 2),
+            "ma20": round(float(r["ma20"]), 2),
+            "ma60": round(float(r["ma60"]), 2),
+        }
+        for _, r in weekly.tail(max_weeks).iterrows()
+    ]
+
+
 def create_app(
     config: AppConfig | None = None,
     data_client: AShareDataClient | None = None,
@@ -60,7 +102,7 @@ def create_app(
         hist = is_historical_date(cutoff)
         code, resolved_name = client.resolve_ticker(ticker)
 
-        df, turnover_estimated = client.fetch_daily_kline(code=code, as_of_date=cutoff, years=4)
+        df, turnover_estimated = client.fetch_daily_kline(code=code, as_of_date=cutoff, years=6)
         if df.empty or len(df) < 10:
             raise ValueError(f"未能获取到 {code} ({resolved_name}) 截至 {cutoff} 的足够历史 K 线数据。")
 
@@ -96,7 +138,7 @@ def create_app(
             position_pct=position_pct,
         )
 
-        # Prepare last 180 bars for interactive K-line chart (matches CYQ scrubber history)
+        # Prepare last 180 daily bars + up to 5 years (~265 weeks) of weekly bars (strictly PIT-safe)
         chart_df = df.copy()
         chart_df["ma20"] = chart_df["close"].rolling(20, min_periods=1).mean().round(2)
         chart_df["ma60"] = chart_df["close"].rolling(60, min_periods=1).mean().round(2)
@@ -118,6 +160,8 @@ def create_app(
             for _, r in chart_df.tail(180).iterrows()
         ]
 
+        kline_weekly_rows = _build_weekly_kline(df, max_weeks=265)
+
         return AnalysisResponse(
             code=code,
             name=display_name,
@@ -127,6 +171,7 @@ def create_app(
             market_weather=weather,
             extras=extras,
             kline=kline_rows,
+            kline_weekly=kline_weekly_rows,
             cyq=cyq_map,
             risk=risk,
             llm_configured=bool(cfg.llm_api_key),
