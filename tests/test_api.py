@@ -73,7 +73,8 @@ def test_health_index_and_analyze_endpoints(tmp_path: Path):
 
     r_home = client.get("/")
     assert r_home.status_code == 200
-    assert "筹码哨兵" in r_home.text
+    assert "CYQ Terminal" in r_home.text
+    assert 'id="kline-chart"' in r_home.text
 
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
