@@ -126,6 +126,8 @@ class AShareDataClient:
         self._session.headers.update({"User-Agent": _UA})
         self._em_lock = threading.Lock()
         self._em_last_call = 0.0
+        # 5-minute negative cooldown when Eastmoney push2his drops connections
+        self._em_kline_cooldown_until = 0.0
 
     def _em_get(
         self,
@@ -303,11 +305,19 @@ class AShareDataClient:
             df = pd.DataFrame()
             end_str = cutoff.replace("-", "") if hist else "20500101"
             # Primary: Eastmoney push2his (gives exact forward-adjusted OHLCV + real daily turnover_pct!)
-            try:
-                secid = em_secid or get_em_secid(code)
-                df = self._fetch_em_kline(secid=secid, limit=years * 260, end_date_yyyymmdd=end_str)
-            except Exception as exc:
-                logger.warning("Eastmoney kline failed for %s: %s", code, exc)
+            # Check cooldown under lock so concurrent worker threads don't stampede a dead endpoint.
+            try_em = False
+            with self._em_lock:
+                if time.time() >= self._em_kline_cooldown_until:
+                    try_em = True
+            if try_em:
+                try:
+                    secid = em_secid or get_em_secid(code)
+                    df = self._fetch_em_kline(secid=secid, limit=years * 260, end_date_yyyymmdd=end_str)
+                except Exception as exc:
+                    logger.warning("Eastmoney kline failed for %s (cooling down 5m): %s", code, exc)
+                    with self._em_lock:
+                        self._em_kline_cooldown_until = time.time() + 300.0
 
             # Fallback: Tencent fqkline (extremely reliable, forward-adjusted)
             if df.empty:
@@ -486,6 +496,56 @@ class AShareDataClient:
         except Exception as exc:
             logger.warning("Eastmoney market breadth failed: %s", exc)
         return result
+
+    def fetch_csi300_constituents(self) -> list[tuple[str, str]]:
+        """Fetch current CSI 300 constituents (code, name) via Eastmoney push2 clist.
+
+        Note: returns the CURRENT constituent list; historical backtests using this
+        universe carry survivorship bias (formerly removed/delisted members excluded).
+        """
+        cache_key = "universe:csi300"
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return [(str(c), str(n)) for c, n in cached]
+
+        members: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for page in range(1, 5):
+            try:
+                resp = self._em_get(
+                    "https://push2.eastmoney.com/api/qt/clist/get",
+                    params={
+                        "pn": str(page),
+                        "pz": "100",
+                        "po": "1",
+                        "np": "1",
+                        "fltt": "2",
+                        "invt": "2",
+                        "fid": "f12",
+                        "fs": "b:BK0500",
+                        "fields": "f12,f14",
+                        "ut": _EM_UT,
+                    },
+                    timeout=12.0,
+                )
+                diff = (resp.json().get("data") or {}).get("diff") or []
+                if not diff:
+                    break
+                for item in diff:
+                    code = str(item.get("f12") or "").strip()
+                    name = str(item.get("f14") or code).strip()
+                    if code.isdigit() and len(code) == 6 and code not in seen:
+                        seen.add(code)
+                        members.append((code, name))
+                if len(diff) < 100:
+                    break
+            except Exception as exc:
+                logger.warning("CSI300 constituents page %d failed: %s", page, exc)
+                break
+
+        if members:
+            self.cache.set(cache_key, members, ttl_seconds=3600 * 24)
+        return members
 
     # ------------------------------------------------------------------
     # Extras: Holder Count, Lockup Expiry, Dragon-Tiger Board, Fund Flow
