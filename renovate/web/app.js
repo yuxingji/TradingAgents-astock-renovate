@@ -180,7 +180,9 @@ function atrPct(kline, n) {
 
 function positionCap(ctx, lv) {
   if (ctx.acute) return { cap: 0, riskCap: null };
-  const riskCap = num(lv.down) && lv.down > 0 ? Math.min(100, (RISK_PER_TRADE / lv.down) * 100) : null;
+  // A stop inside one ATR understates real risk, so size against at least 1x ATR.
+  const effDown = Math.max(lv.down || 0, lv.atr || 0);
+  const riskCap = effDown > 0 ? Math.min(100, (RISK_PER_TRADE / effDown) * 100) : null;
   const cap = num(riskCap) ? Math.min(ctx.regime.cap, riskCap) : ctx.regime.cap;
   return { cap, riskCap };
 }
@@ -311,7 +313,8 @@ function renderSide(data) {
   } else {
     why.push(`大盘${ctx.regime.name} → <b>${ctx.regime.cap}%</b>`);
     if (num(pc.riskCap)) {
-      why.push(`止损距离 <b>${(lv.down * 100).toFixed(1)}%</b>，单笔亏损 ≤1% → <b>${pc.riskCap.toFixed(1)}%</b>`);
+      const basis = lv.stopInsideAtr ? `按 1×ATR <b>${(lv.atr * 100).toFixed(1)}%</b> 计` : `止损距离 <b>${((lv.down || 0) * 100).toFixed(1)}%</b>`;
+      why.push(`${basis}，单笔亏损 ≤1% → <b>${pc.riskCap.toFixed(1)}%</b>`);
     }
     why.push("取较小值");
   }
@@ -487,7 +490,8 @@ function renderCharts() {
   let yMin = 0;
   let yMax = 1;
   function computeY(i0, i1) {
-    const seg = kline.slice(Math.max(0, i0), Math.min(kline.length, i1 + 1));
+    let seg = kline.slice(Math.max(0, i0), Math.min(kline.length, i1 + 1));
+    if (!seg.length) seg = kline;
     const kLow = Math.min(...seg.map((d) => d.low));
     const kHigh = Math.max(...seg.map((d) => d.high));
     const near = (p) => num(p) && p >= kLow * 0.85 && p <= kHigh * 1.15;
@@ -536,19 +540,26 @@ function renderCharts() {
   if (num(lv.stop)) levels.push(["止损", lv.stop, C.up, [4, 3]]);
   if (lv.targets[0]) levels.push(["阻力", lv.targets[0].price, C.warn, [4, 3]]);
   if (userCost) levels.push(["成本", userCost, C.accent, "solid"]);
-  const plotH = Math.max(100, $("kline-chart").clientHeight - GRID_TOP - GRID_BOTTOM);
-  const pxPerUnit = plotH / (yMax - yMin);
-  const placed = [];
-  const marks = levels.map(([name, value, color, dash]) => {
-    const collides = placed.some((p) => Math.abs(p - value) * pxPerUnit < 15);
-    placed.push(value);
-    return {
-      name,
-      yAxis: value,
-      lineStyle: { color, type: dash, width: 1 },
-      label: collides ? levelLabel(`${name} ${fx(value)}`, color, "insideStartTop") : axisTag(value, color),
-    };
-  });
+  // Rebuilt on every zoom: levels outside the visible price range are dropped,
+  // and collision checks use the current scale.
+  function buildMarks() {
+    const plotH = Math.max(100, $("kline-chart").clientHeight - GRID_TOP - GRID_BOTTOM);
+    const pxPerUnit = plotH / (yMax - yMin);
+    const placed = [];
+    return levels
+      .filter(([, value]) => value >= yMin && value <= yMax)
+      .map(([name, value, color, dash]) => {
+        const collides = placed.some((p) => Math.abs(p - value) * pxPerUnit < 15);
+        placed.push(value);
+        return {
+          name,
+          yAxis: value,
+          lineStyle: { color, type: dash, width: 1 },
+          label: collides ? levelLabel(`${name} ${fx(value)}`, color, "insideStartTop") : axisTag(value, color),
+        };
+      });
+  }
+  const marks = buildMarks();
 
   const axisLabel = { color: C.muted, fontSize: 10, fontFamily: C.fontNum, alignMinLabel: "left", alignMaxLabel: "right" };
 
@@ -701,13 +712,14 @@ function renderCharts() {
       bars.push({ value: [pct, p, prev, next], itemStyle: { color: p <= snap.close ? C.profitBar : C.trapBar } });
     }
 
+    const inView = (p) => num(p) && p >= yMin && p <= yMax;
     const cyqMarks = [
-      { yAxis: snap.close, lineStyle: { color: C.text, width: 1 }, label: levelLabel(fx(snap.close), C.text, "insideEndTop") },
-      { yAxis: snap.avg_cost, lineStyle: { color: C.muted, type: [4, 3], width: 1 }, label: levelLabel(`均 ${fx(snap.avg_cost)}`, C.text2, "insideEndBottom") },
-    ];
-    if (userCost && userCost >= yMin && userCost <= yMax) {
-      cyqMarks.push({ yAxis: userCost, lineStyle: { color: C.accent, width: 1 }, label: levelLabel(`成本 ${fx(userCost)}`, C.accent, "insideStartTop") });
-    }
+      [snap.close, { color: C.text, width: 1 }, levelLabel(fx(snap.close), C.text, "insideEndTop")],
+      [snap.avg_cost, { color: C.muted, type: [4, 3], width: 1 }, levelLabel(`均 ${fx(snap.avg_cost)}`, C.text2, "insideEndBottom")],
+      [userCost, { color: C.accent, width: 1 }, levelLabel(`成本 ${fx(userCost)}`, C.accent, "insideStartTop")],
+    ]
+      .filter(([p]) => inView(p))
+      .map(([p, lineStyle, label]) => ({ yAxis: p, lineStyle, label }));
 
     state.cyqChart.setOption(
       {
@@ -801,7 +813,10 @@ function renderCharts() {
     const i0 = num(dz.startValue) ? dz.startValue : Math.floor((dz.start / 100) * (kline.length - 1));
     const i1 = num(dz.endValue) ? dz.endValue : Math.ceil((dz.end / 100) * (kline.length - 1));
     computeY(i0, i1);
-    state.klineChart.setOption({ yAxis: [{ min: yMin, max: yMax }, {}] });
+    state.klineChart.setOption({
+      yAxis: [{ min: yMin, max: yMax }, {}],
+      series: [{ name: kName, markLine: { data: buildMarks() } }],
+    });
     drawCyq(currentSnap);
   });
 }
@@ -832,27 +847,60 @@ function renderWatchlist() {
 
 /* ---------------- API ---------------- */
 
+// Holding cost is remembered per stock so switching tickers never carries
+// one stock's cost onto another.
+const costKey = (code) => `cyq_cost_${code}`;
+let costEdited = false;
+
+function selectTicker(code) {
+  $("ticker-input").value = code;
+  $("cost-input").value = localStorage.getItem(costKey(code)) || "";
+  costEdited = false;
+  loadAnalysis();
+}
+
+let reqSeq = 0;
+let inflight = null;
+
 async function loadAnalysis() {
   clearError();
   const ticker = $("ticker-input").value.trim();
   if (!ticker) return;
+
+  // Typed a different stock without touching the cost field: don't reuse the old cost.
+  const current = state.analysis ? state.analysis.code : null;
+  if (!costEdited && current && ticker !== current) {
+    $("cost-input").value = /^\d{6}$/.test(ticker) ? localStorage.getItem(costKey(ticker)) || "" : "";
+  }
+
   const asOf = $("date-input").value.trim();
   const cost = Number($("cost-input").value);
-
   const params = new URLSearchParams({ ticker, holding_status: cost > 0 ? "holding" : "watching" });
   if (asOf) params.set("as_of_date", asOf);
   if (cost > 0) params.set("user_cost", String(cost));
 
+  // Only the latest request may render; older ones are aborted and ignored.
+  const seq = ++reqSeq;
+  if (inflight) inflight.abort();
+  inflight = new AbortController();
   setProgress(true);
   try {
-    const resp = await fetch(`/api/analyze?${params}`);
+    const resp = await fetch(`/api/analyze?${params}`, { signal: inflight.signal });
     const body = await resp.json();
+    if (seq !== reqSeq) return;
     if (!resp.ok) throw new Error(body.detail || "请求失败");
+    if (cost > 0) localStorage.setItem(costKey(body.code), String(cost));
+    else if (costEdited) localStorage.removeItem(costKey(body.code));
+    costEdited = false;
     renderAnalysis(body);
   } catch (err) {
+    if (seq !== reqSeq || err.name === "AbortError") return;
     showError(err.message);
   } finally {
-    setProgress(false);
+    if (seq === reqSeq) {
+      setProgress(false);
+      inflight = null;
+    }
   }
 }
 
@@ -995,9 +1043,8 @@ function setupSearch() {
   dd.addEventListener("click", (e) => {
     const row = e.target.closest(".dropdown-item");
     if (!row) return;
-    input.value = row.dataset.code;
     dd.classList.add("hidden");
-    loadAnalysis();
+    selectTicker(row.dataset.code);
   });
   document.addEventListener("click", (e) => {
     if (!e.target.closest(".search")) dd.classList.add("hidden");
@@ -1064,8 +1111,12 @@ document.addEventListener("DOMContentLoaded", () => {
 
   $("watchlist").addEventListener("click", (e) => {
     const b = e.target.closest("[data-ticker]");
-    if (!b) return;
-    $("ticker-input").value = b.dataset.ticker;
+    if (b) selectTicker(b.dataset.ticker);
+  });
+
+  $("cost-input").addEventListener("input", () => (costEdited = true));
+  $("date-clear").addEventListener("click", () => {
+    $("date-input").value = "";
     loadAnalysis();
   });
 
@@ -1103,6 +1154,6 @@ document.addEventListener("DOMContentLoaded", () => {
   const qs = new URLSearchParams(location.search);
   $("ticker-input").value = qs.get("t") || localStorage.getItem("cyq_last_ticker") || "688981";
   if (qs.get("d")) $("date-input").value = qs.get("d");
-  if (qs.get("c")) $("cost-input").value = qs.get("c");
+  $("cost-input").value = qs.get("c") || localStorage.getItem(costKey($("ticker-input").value)) || "";
   loadAnalysis();
 });
