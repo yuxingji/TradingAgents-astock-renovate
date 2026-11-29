@@ -319,3 +319,131 @@ class PaperTradeEntry(BaseModel):
     pnl_yuan: float | None = None
     return_5d_pct: float | None = None
     return_15d_pct: float | None = None
+
+
+# ---------------------------------------------------------------------------
+# Batch 3: Capital Flow Radar (Broad ETF Shares, CSI300/SSE50, Speculative)
+# ---------------------------------------------------------------------------
+
+
+class EtfShareHistoryPoint(BaseModel):
+    date: str
+    shares_yi: float
+
+
+class BroadEtfFlowItem(BaseModel):
+    code: str
+    name: str
+    exchange: Literal["SH", "SZ"]
+    index_tracked: str
+    stat_date: str | None = None
+    price: float | None = None
+    change_pct: float | None = None
+    amount_yi: float | None = None
+    shares_yi: float | None = None
+    aum_yi: float | None = None
+    share_change_1d_yi: float | None = None
+    share_change_5d_yi: float | None = None
+    est_net_flow_1d_yi: float | None = None
+    est_net_flow_5d_yi: float | None = None
+    main_net_inflow_1d_yi: float | None = None
+    history: list[EtfShareHistoryPoint] = Field(default_factory=list)
+    data_source: str = ""
+    data_note: str | None = None
+
+
+class EtfFlowSummary(BaseModel):
+    as_of_date: str | None = None
+    etfs: list[BroadEtfFlowItem] = Field(default_factory=list)
+    total_share_change_1d_yi: float | None = None
+    total_share_change_5d_yi: float | None = None
+    total_est_net_flow_1d_yi: float | None = None
+    total_est_net_flow_5d_yi: float | None = None
+    covered_1d_count: int = 0
+    covered_5d_count: int = 0
+    proxy_note: str = (
+        "宽基 ETF 份额净申购是机构/托底资金的直接代理指标（上交所官方日度份额 + 深交所最新份额）。"
+        "份额显著扩张反映一级市场净申购，但不保证指数立即反转。"
+    )
+
+
+class LateSessionVolumeSignal(BaseModel):
+    trade_date: str | None = None
+    late_30m_vol_share_pct: float | None = None
+    late_30m_vol_ratio: float | None = None
+    late_30m_price_change_pct: float | None = None
+    lookback_days: int = 0
+    is_mild_expansion: bool = False
+    validated: bool = False
+    validation_label: str = "未经历史验证"
+    validation_note: str = (
+        "未经历史验证：腾讯5分钟K线仅保留近数周数据，无法在5年回测引擎中检验统计有效性，仅作盘面观察参考。"
+    )
+
+
+class HeavyweightFlowItem(BaseModel):
+    code: str
+    name: str
+    board_name: str
+    board_limit_pct: int
+    universes: list[str] = Field(default_factory=list)
+    price: float
+    change_pct: float
+    amount_yi: float
+    turnover_pct: float
+    volume_ratio: float
+    float_mcap_yi: float
+    main_net_inflow_1d_yi: float | None = None
+    main_inflow_ratio_1d_pct: float | None = None
+    main_net_inflow_5d_yi: float | None = None
+    main_inflow_ratio_5d_pct: float | None = None
+    is_quiet_consolidation: bool = False
+    late_session: LateSessionVolumeSignal | None = None
+
+
+class FundFlowRadarResponse(BaseModel):
+    generated_at: str
+    universe: Literal["csi300", "sse50", "all"]
+    sort_by: Literal["net_inflow_5d", "net_inflow_1d", "inflow_ratio_5d", "quiet_accumulation"]
+    etf_summary: EtfFlowSummary
+    heavyweight_total_scanned: int = 0
+    heavyweight_flows: list[HeavyweightFlowItem] = Field(default_factory=list)
+    late_volume_validated: bool = False
+    late_volume_disclaimer: str = (
+        "尾盘温和放量指标未经历史验证（短周期分钟数据无法做5年样本外回测），请勿将其视为统计证实的买入信号。"
+    )
+    data_warnings: list[str] = Field(default_factory=list)
+
+
+class SpeculativeStockItem(BaseModel):
+    code: str
+    name: str
+    board_name: str
+    board_limit_pct: int
+    price: float
+    change_pct: float
+    amount_yi: float
+    turnover_pct: float
+    volume_ratio: float | None = None
+    float_mcap_yi: float | None = None
+    main_net_inflow_1d_yi: float | None = None
+    main_net_inflow_5d_yi: float | None = None
+    on_dragon_tiger: bool = False
+    lhb_trade_date: str | None = None
+    lhb_net_buy_yi: float | None = None
+    lhb_reason: str | None = None
+    late_session: LateSessionVolumeSignal | None = None
+    risk_tags: list[str] = Field(default_factory=list)
+
+
+class SpeculativeRadarResponse(BaseModel):
+    generated_at: str
+    source_note: str = (
+        "独立活跃异动/高波动标的池（基于最新龙虎榜与高换手强波动筛选），与沪深300/上证50权重池严格隔离。"
+    )
+    risk_warning: str = (
+        "高波动/游资博弈标的换手剧烈且跳空风险极高，本列表仅客观呈现资金异动事实，不构成买入推荐，严禁无止损追高。"
+    )
+    lhb_latest_date: str | None = None
+    items: list[SpeculativeStockItem] = Field(default_factory=list)
+    data_warnings: list[str] = Field(default_factory=list)

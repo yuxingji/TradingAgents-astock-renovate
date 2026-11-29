@@ -551,6 +551,7 @@ def evaluate_risk_dashboard(
     code: str = "",
     backtest_report: dict[str, Any] | None = None,
     pattern_df: pd.DataFrame | None = None,
+    pattern_df_unavailable_reason: str | None = None,
 ) -> RiskDashboard:
     """Run deterministic risk, R:R, position-cap, and empirical pattern evaluation."""
     cyq_long = cyq_map["long"]
@@ -960,9 +961,14 @@ def evaluate_risk_dashboard(
     )
 
     # Historical pattern stats: run on back-adjusted `pattern_df` (hfq) when provided so live
-    # signal detection matches the hfq backtest exactly; never emits "机会" labels.
-    pat_src = pattern_df if (pattern_df is not None and not pattern_df.empty) else df
-    historical_patterns, historical_patterns_summary = _evaluate_historical_patterns(pat_src, report)
+    # signal detection matches the hfq backtest exactly; NEVER silently fall back to qfq when
+    # caller explicitly signals `pattern_df_unavailable_reason`; never emits "机会" labels.
+    if pattern_df_unavailable_reason:
+        historical_patterns = []
+        historical_patterns_summary = pattern_df_unavailable_reason
+    else:
+        pat_src = pattern_df if (pattern_df is not None and not pattern_df.empty) else df
+        historical_patterns, historical_patterns_summary = _evaluate_historical_patterns(pat_src, report)
 
     # Overall status light (v0.2口径: weak market lowers cap to 10%, ONLY acute crash locks cap to 0%)
     stock_red_count = sum(

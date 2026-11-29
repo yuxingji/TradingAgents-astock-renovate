@@ -54,10 +54,10 @@ MAJOR_INDICES: tuple[tuple[str, str, str, str], ...] = (
 
 
 def get_market_prefix(code: str) -> str:
-    """Return 'sh' / 'sz' / 'bj' for a 6-digit A-share code (920xxx -> bj)."""
+    """Return 'sh' / 'sz' / 'bj' for a 6-digit A-share / ETF code (920xxx -> bj, 5xxxxx -> sh)."""
     if code.startswith(("92", "8", "4")):
         return "bj"
-    if code.startswith(("6", "9")):
+    if code.startswith(("5", "6", "9")):
         return "sh"
     return "sz"
 
@@ -763,6 +763,406 @@ class AShareDataClient:
             logger.warning("Fund flow fetch failed for %s: %s", code, exc)
             warnings.append("主力资金流数据暂时不可用")
             return None, None
+
+    # ------------------------------------------------------------------
+    # Batch 3: Capital Flow Radar (ETF Shares, CSI300/SSE50, Intraday 5m, LHB)
+    # ------------------------------------------------------------------
+
+    def fetch_sse_etf_shares_by_date(self, stat_date: str) -> dict[str, tuple[str, float]]:
+        """Fetch official SSE daily ETF share counts for a specific YYYY-MM-DD date.
+
+        Verified unit on SSE `COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L`:
+        `TOT_VOL` is in 万份 (10,000 shares) -> divide by 10,000.0 for 亿份.
+        Returns `{code: (stat_date, shares_yi)}`. Empty dict on non-trading days.
+        """
+        cache_key = f"sse_etf_shares:{stat_date}"
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return {str(k): (str(v[0]), float(v[1])) for k, v in cached.items()}
+
+        try:
+            resp = self._session.get(
+                "https://query.sse.com.cn/commonQuery.do",
+                params={
+                    "sqlId": "COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L",
+                    "STAT_DATE": stat_date,
+                    "isPagination": "false",
+                },
+                headers={"Referer": "https://www.sse.com.cn/"},
+                timeout=12.0,
+            )
+            resp.raise_for_status()
+            rows = resp.json().get("result") or []
+            out: dict[str, tuple[str, float]] = {}
+            for row in rows:
+                code = str(row.get("SEC_CODE") or "").strip()
+                vol_wan = self._safe_float(row.get("TOT_VOL"), default=-1.0)
+                dt = str(row.get("STAT_DATE") or stat_date)[:10]
+                if code and vol_wan > 0:
+                    out[code] = (dt, round(vol_wan / 10000.0, 4))
+            today_str = market_today().strftime("%Y-%m-%d")
+            if out:
+                ttl = 3600 * 24 * 7 if stat_date < today_str else 1800
+                self.cache.set(cache_key, {k: [v[0], v[1]] for k, v in out.items()}, ttl_seconds=ttl)
+            elif stat_date < today_str:
+                # Non-trading day in the past: cache empty result for 24h
+                self.cache.set(cache_key, {}, ttl_seconds=3600 * 24)
+            return out
+        except Exception as exc:
+            logger.warning("SSE ETF shares fetch failed for %s: %s", stat_date, exc)
+            return {}
+
+    def fetch_szse_etf_share_latest(self, code: str) -> tuple[str | None, float | None, list[tuple[str, float]]]:
+        """Fetch latest official SZSE ETF share count via CATALOGID=1945 & persist daily snapshot.
+
+        Verified unit on SZSE CATALOGID=1945:
+        `dqgm` is comma-formatted string in 万份 (10,000 shares) -> divide by 10,000.0 for 亿份.
+        Because SZSE CATALOGID=1945 only serves the latest trading day, each fetched `(date, shares_yi)`
+        is appended to a long-lived SQLite history map so 1d/5d deltas accumulate cleanly across days.
+        """
+        hist_key = f"szse_etf_share_hist:{code}"
+        hist_map: dict[str, float] = dict(self.cache.get(hist_key) or {})
+
+        snap_key = f"szse_etf_share_latest:{code}"
+        cached_latest = self.cache.get(snap_key)
+        stat_date: str | None = None
+        shares_yi: float | None = None
+        if cached_latest is not None:
+            stat_date = cached_latest.get("date")
+            shares_yi = cached_latest.get("shares_yi")
+        else:
+            try:
+                resp = self._session.get(
+                    "https://www.szse.cn/api/report/ShowReport/data",
+                    params={
+                        "SHOWTYPE": "JSON",
+                        "CATALOGID": "1945",
+                        "TABKEY": "tab1",
+                        "txtQueryKeyAndJC": code,
+                    },
+                    headers={
+                        "Referer": "https://www.szse.cn/market/product/list/etfList/index.html",
+                        "X-Requested-With": "XMLHttpRequest",
+                    },
+                    timeout=12.0,
+                )
+                resp.raise_for_status()
+                payload = resp.json()
+                block = payload[0] if isinstance(payload, list) and payload else {}
+                meta = block.get("metadata") or {}
+                sub_date = str(meta.get("subname") or "").strip()[:10]
+                for row in block.get("data") or []:
+                    sys_key = str(row.get("sys_key") or "")
+                    if code not in sys_key:
+                        continue
+                    dqgm_raw = str(row.get("dqgm") or "").replace(",", "").strip()
+                    vol_wan = self._safe_float(dqgm_raw, default=-1.0)
+                    if vol_wan > 0:
+                        stat_date = sub_date or market_today().strftime("%Y-%m-%d")
+                        shares_yi = round(vol_wan / 10000.0, 4)
+                        break
+                if stat_date and shares_yi is not None:
+                    self.cache.set(snap_key, {"date": stat_date, "shares_yi": shares_yi}, ttl_seconds=1800)
+                    hist_map[stat_date] = shares_yi
+                    # Keep latest 30 distinct trading days
+                    trimmed = dict(sorted(hist_map.items())[-30:])
+                    hist_map = trimmed
+                    self.cache.set(hist_key, hist_map, ttl_seconds=3600 * 24 * 365)
+            except Exception as exc:
+                logger.warning("SZSE ETF share fetch failed for %s: %s", code, exc)
+
+        sorted_hist = [(d, float(v)) for d, v in sorted(hist_map.items())]
+        if stat_date is None and sorted_hist:
+            stat_date, shares_yi = sorted_hist[-1]
+        return stat_date, shares_yi, sorted_hist
+
+    def fetch_etf_quotes_and_flows(self, codes: list[str]) -> dict[str, dict[str, Any]]:
+        """Fetch latest price, change_pct, amount_yi, and secondary-market main net inflow for ETFs."""
+        if not codes:
+            return {}
+        norm_codes = [c.strip() for c in codes if c.strip()]
+        cache_key = "etf_quotes:" + ",".join(sorted(norm_codes))
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        secids = ",".join(get_em_secid(c) for c in norm_codes)
+        out: dict[str, dict[str, Any]] = {}
+        try:
+            resp = self._em_get(
+                "https://push2.eastmoney.com/api/qt/ulist.np/get",
+                params={
+                    "fltt": "2",
+                    "secids": secids,
+                    "fields": "f2,f3,f5,f6,f8,f10,f12,f14,f20,f21,f38,f39,f62,f164,f184",
+                    "ut": _EM_UT,
+                },
+                timeout=10.0,
+            )
+            diff = (resp.json().get("data") or {}).get("diff") or []
+            for item in diff:
+                code = str(item.get("f12") or "").strip()
+                if not code:
+                    continue
+                price = self._safe_float(item.get("f2"), default=0.0)
+                out[code] = {
+                    "code": code,
+                    "name": str(item.get("f14") or code).strip(),
+                    "price": round(price, 3) if price > 0 else None,
+                    "change_pct": round(self._safe_float(item.get("f3")), 2),
+                    "amount_yi": round(self._safe_float(item.get("f6")) / 1e8, 2),
+                    "main_net_inflow_1d_yi": round(self._safe_float(item.get("f62")) / 1e8, 2),
+                    "main_net_inflow_5d_yi": round(self._safe_float(item.get("f164")) / 1e8, 2),
+                }
+            if out:
+                self.cache.set(cache_key, out, ttl_seconds=180)
+        except Exception as exc:
+            logger.warning("Eastmoney ETF quote fetch failed: %s", exc)
+        return out
+
+    def fetch_board_fund_flows(self, board_fs: str, max_pages: int = 4) -> list[dict[str, Any]]:
+        """Fetch live/latest quote + 1d & 5d main-force fund flow for an Eastmoney index board.
+
+        Verified boards: `b:BK0500` (沪深300, 300 stocks), `b:BK0611` (上证50, 50 stocks).
+        Verified units on push2 clist:
+        - f6 (amount), f20 (mcap), f21 (float mcap), f62 (1d net inflow), f164 (5d net inflow): 元 -> /1e8 = 亿元
+        - f3 (change_pct), f8 (turnover_pct), f184 (1d inflow ratio), f165 (5d inflow ratio): %
+        - f10 (volume_ratio): ratio (e.g. 1.44 = 1.44x)
+        """
+        cache_key = f"board_flow:{board_fs}"
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        rows: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for page in range(1, max_pages + 1):
+            try:
+                resp = self._em_get(
+                    "https://push2.eastmoney.com/api/qt/clist/get",
+                    params={
+                        "pn": str(page),
+                        "pz": "100",
+                        "po": "1",
+                        "np": "1",
+                        "fltt": "2",
+                        "invt": "2",
+                        "fid": "f164",
+                        "fs": board_fs,
+                        "fields": "f12,f14,f2,f3,f6,f8,f10,f20,f21,f62,f184,f164,f165",
+                        "ut": _EM_UT,
+                    },
+                    timeout=12.0,
+                )
+                diff = (resp.json().get("data") or {}).get("diff") or []
+                if not diff:
+                    break
+                for item in diff:
+                    code = str(item.get("f12") or "").strip()
+                    price = self._safe_float(item.get("f2"), default=0.0)
+                    if not (code.isdigit() and len(code) == 6) or code in seen or price <= 0:
+                        continue
+                    seen.add(code)
+                    rows.append(
+                        {
+                            "code": code,
+                            "name": str(item.get("f14") or code).strip(),
+                            "price": round(price, 2),
+                            "change_pct": round(self._safe_float(item.get("f3")), 2),
+                            "amount_yi": round(self._safe_float(item.get("f6")) / 1e8, 2),
+                            "turnover_pct": round(self._safe_float(item.get("f8")), 2),
+                            "volume_ratio": round(self._safe_float(item.get("f10"), default=1.0), 2),
+                            "float_mcap_yi": round(self._safe_float(item.get("f21")) / 1e8, 1),
+                            "main_net_inflow_1d_yi": round(self._safe_float(item.get("f62")) / 1e8, 2)
+                            if item.get("f62") not in (None, "-")
+                            else None,
+                            "main_inflow_ratio_1d_pct": round(self._safe_float(item.get("f184")), 2)
+                            if item.get("f184") not in (None, "-")
+                            else None,
+                            "main_net_inflow_5d_yi": round(self._safe_float(item.get("f164")) / 1e8, 2)
+                            if item.get("f164") not in (None, "-")
+                            else None,
+                            "main_inflow_ratio_5d_pct": round(self._safe_float(item.get("f165")), 2)
+                            if item.get("f165") not in (None, "-")
+                            else None,
+                        }
+                    )
+                if len(diff) < 100:
+                    break
+            except Exception as exc:
+                logger.warning("Board fund flow fetch failed for %s page %d: %s", board_fs, page, exc)
+                break
+
+        if rows:
+            self.cache.set(cache_key, rows, ttl_seconds=180)
+        return rows
+
+    def fetch_intraday_m5_bars(self, code: str, count: int = 240) -> list[dict[str, Any]]:
+        """Fetch recent 5-minute intraday bars via Tencent `mkline` (cached 10m).
+
+        Each full A-share session has 48 five-minute bars (`09:35..15:00`), so
+        `count=240` covers ~5 recent trading days for late-30m volume comparison.
+        """
+        cache_key = f"m5:{code}:{count}"
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        t_sym = f"{get_market_prefix(code)}{code}"
+        try:
+            resp = self._session.get(
+                "https://ifzq.gtimg.cn/appstock/app/kline/mkline",
+                params={"param": f"{t_sym},m5,,{count}"},
+                timeout=10.0,
+            )
+            resp.raise_for_status()
+            raw_bars = ((resp.json().get("data") or {}).get(t_sym) or {}).get("m5") or []
+            bars: list[dict[str, Any]] = []
+            for row in raw_bars:
+                if not isinstance(row, list) or len(row) < 6:
+                    continue
+                ts = str(row[0]).strip()
+                if len(ts) < 12:
+                    continue
+                bars.append(
+                    {
+                        "ts": ts,
+                        "date": f"{ts[:4]}-{ts[4:6]}-{ts[6:8]}",
+                        "hhmm": ts[8:12],
+                        "open": self._safe_float(row[1]),
+                        "close": self._safe_float(row[2]),
+                        "high": self._safe_float(row[3]),
+                        "low": self._safe_float(row[4]),
+                        "volume": self._safe_float(row[5]),
+                    }
+                )
+            if bars:
+                self.cache.set(cache_key, bars, ttl_seconds=600)
+            return bars
+        except Exception as exc:
+            logger.warning("Tencent m5 kline fetch failed for %s: %s", code, exc)
+            return []
+
+    def fetch_latest_dragon_tiger(self, limit: int = 80) -> tuple[str | None, list[dict[str, Any]]]:
+        """Fetch latest-trading-day Dragon-Tiger Board rows from Eastmoney datacenter."""
+        cache_key = f"lhb_latest:{limit}"
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return cached.get("trade_date"), cached.get("rows", [])
+
+        try:
+            resp = self._em_get(
+                _EM_DATACENTER_URL,
+                params={
+                    "reportName": "RPT_DAILYBILLBOARD_DETAILSNEW",
+                    "columns": "SECURITY_CODE,SECURITY_NAME_ABBR,TRADE_DATE,CLOSE_PRICE,CHANGE_RATE,TURNOVERRATE,BILLBOARD_NET_AMT,EXPLANATION",
+                    "pageNumber": "1",
+                    "pageSize": str(limit),
+                    "sortColumns": "TRADE_DATE,BILLBOARD_NET_AMT",
+                    "sortTypes": "-1,-1",
+                    "source": "WEB",
+                    "client": "WEB",
+                },
+                timeout=12.0,
+            )
+            raw = (resp.json().get("result") or {}).get("data") or []
+            if not raw:
+                return None, []
+            latest_date = str(raw[0].get("TRADE_DATE") or "")[:10]
+            by_code: dict[str, dict[str, Any]] = {}
+            for r in raw:
+                tdate = str(r.get("TRADE_DATE") or "")[:10]
+                if tdate != latest_date:
+                    continue
+                code = str(r.get("SECURITY_CODE") or "").strip()
+                if not (code.isdigit() and len(code) == 6):
+                    continue
+                net_yi = round(self._safe_float(r.get("BILLBOARD_NET_AMT")) / 1e8, 2)
+                reason = str(r.get("EXPLANATION") or "").strip()
+                if code not in by_code:
+                    by_code[code] = {
+                        "code": code,
+                        "name": str(r.get("SECURITY_NAME_ABBR") or code).strip(),
+                        "trade_date": latest_date,
+                        "close": round(self._safe_float(r.get("CLOSE_PRICE")), 2),
+                        "change_pct": round(self._safe_float(r.get("CHANGE_RATE")), 2),
+                        "turnover_pct": round(self._safe_float(r.get("TURNOVERRATE")), 2),
+                        "lhb_net_buy_yi": net_yi,
+                        "reasons": [reason] if reason else [],
+                    }
+                else:
+                    if reason and reason not in by_code[code]["reasons"]:
+                        by_code[code]["reasons"].append(reason)
+                    if abs(net_yi) > abs(by_code[code]["lhb_net_buy_yi"]):
+                        by_code[code]["lhb_net_buy_yi"] = net_yi
+            rows = [
+                {
+                    **v,
+                    "reason": "；".join(v["reasons"][:2]),
+                }
+                for v in by_code.values()
+            ]
+            self.cache.set(cache_key, {"trade_date": latest_date, "rows": rows}, ttl_seconds=600)
+            return latest_date, rows
+        except Exception as exc:
+            logger.warning("Latest dragon-tiger fetch failed: %s", exc)
+            return None, []
+
+    def fetch_high_turnover_movers(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Fetch top A-share active high-turnover movers via Eastmoney push2 clist."""
+        cache_key = f"high_turnover_movers:{limit}"
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        try:
+            resp = self._em_get(
+                "https://push2.eastmoney.com/api/qt/clist/get",
+                params={
+                    "pn": "1",
+                    "pz": str(limit),
+                    "po": "1",
+                    "np": "1",
+                    "fltt": "2",
+                    "invt": "2",
+                    "fid": "f8",
+                    "fs": "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23",
+                    "fields": "f12,f14,f2,f3,f6,f8,f10,f20,f21,f62,f184,f164,f165",
+                    "ut": _EM_UT,
+                },
+                timeout=12.0,
+            )
+            diff = (resp.json().get("data") or {}).get("diff") or []
+            rows: list[dict[str, Any]] = []
+            for item in diff:
+                code = str(item.get("f12") or "").strip()
+                price = self._safe_float(item.get("f2"), default=0.0)
+                if not (code.isdigit() and len(code) == 6) or price <= 0:
+                    continue
+                rows.append(
+                    {
+                        "code": code,
+                        "name": str(item.get("f14") or code).strip(),
+                        "price": round(price, 2),
+                        "change_pct": round(self._safe_float(item.get("f3")), 2),
+                        "amount_yi": round(self._safe_float(item.get("f6")) / 1e8, 2),
+                        "turnover_pct": round(self._safe_float(item.get("f8")), 2),
+                        "volume_ratio": round(self._safe_float(item.get("f10"), default=1.0), 2),
+                        "float_mcap_yi": round(self._safe_float(item.get("f21")) / 1e8, 1),
+                        "main_net_inflow_1d_yi": round(self._safe_float(item.get("f62")) / 1e8, 2)
+                        if item.get("f62") not in (None, "-")
+                        else None,
+                        "main_net_inflow_5d_yi": round(self._safe_float(item.get("f164")) / 1e8, 2)
+                        if item.get("f164") not in (None, "-")
+                        else None,
+                    }
+                )
+            if rows:
+                self.cache.set(cache_key, rows, ttl_seconds=180)
+            return rows
+        except Exception as exc:
+            logger.warning("High-turnover movers fetch failed: %s", exc)
+            return []
 
     @staticmethod
     def _safe_float(val: Any, default: float = 0.0) -> float:

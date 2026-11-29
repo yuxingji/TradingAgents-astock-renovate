@@ -14,6 +14,7 @@ from renovate import __version__
 from renovate.ai.diagnosis import run_anti_sycophancy_diagnosis
 from renovate.analytics.cyq import compute_multi_timeframe_cyq
 from renovate.analytics.market_weather import build_market_weather
+from renovate.analytics.radar import build_fund_flow_radar, build_speculative_radar
 from renovate.analytics.warning_engine import evaluate_risk_dashboard
 from renovate.config import AppConfig
 from renovate.data.client import AShareDataClient, is_historical_date, parse_as_of_date
@@ -21,10 +22,12 @@ from renovate.data.models import (
     AnalysisResponse,
     DiagnoseRequest,
     DiagnoseResponse,
+    FundFlowRadarResponse,
     MarketWeather,
     PaperTradeCreate,
     PaperTradeEntry,
     SearchResult,
+    SpeculativeRadarResponse,
 )
 from renovate.storage.journal import PaperTradeJournal
 
@@ -131,13 +134,28 @@ def create_app(
 
         # Fetch back-adjusted (hfq) K-line for live pattern detection so it matches
         # the hfq backtest price basis (reuses the SQLite cache cleanly).
+        # NEVER fall back to qfq when hfq fetch fails or its latest date mismatches qfq.
         pattern_df = None
+        pattern_unavailable_reason: str | None = None
         try:
             hfq_df, _ = client.fetch_daily_kline(code=code, as_of_date=cutoff, years=6, adjust="hfq")
-            if hfq_df is not None and len(hfq_df) >= 10:
-                pattern_df = hfq_df
+            if hfq_df is None or len(hfq_df) < 10:
+                pattern_unavailable_reason = "后复权数据不可用，本次不做形态判定"
+            else:
+                hfq_last_date = str(hfq_df.iloc[-1]["date"])[:10]
+                if hfq_last_date != actual_date:
+                    logger.warning(
+                        "hfq last date (%s) mismatches qfq last date (%s) for %s; skipping pattern detection",
+                        hfq_last_date,
+                        actual_date,
+                        code,
+                    )
+                    pattern_unavailable_reason = "后复权数据不可用，本次不做形态判定"
+                else:
+                    pattern_df = hfq_df
         except Exception as exc:
-            logger.warning("Failed to fetch hfq kline for %s pattern check; falling back to qfq: %s", code, exc)
+            logger.warning("Failed to fetch hfq kline for %s pattern check; skipping pattern detection: %s", code, exc)
+            pattern_unavailable_reason = "后复权数据不可用，本次不做形态判定"
 
         risk = evaluate_risk_dashboard(
             df=df,
@@ -149,6 +167,7 @@ def create_app(
             position_pct=position_pct,
             code=code,
             pattern_df=pattern_df,
+            pattern_df_unavailable_reason=pattern_unavailable_reason,
         )
 
         # Prepare last 180 daily bars + up to 5 years (~265 weeks) of weekly bars (strictly PIT-safe)
@@ -210,6 +229,42 @@ def create_app(
             return build_market_weather(client, as_of_date=as_of_date)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/radar", response_model=FundFlowRadarResponse)
+    def radar(
+        universe: Literal["csi300", "sse50", "all"] = "csi300",
+        sort_by: Literal["net_inflow_5d", "net_inflow_1d", "inflow_ratio_5d", "quiet_accumulation"] = "net_inflow_5d",
+        limit: int = Query(default=20, ge=5, le=50),
+        include_late_volume: bool = True,
+    ) -> FundFlowRadarResponse:
+        try:
+            return build_fund_flow_radar(
+                client=client,
+                universe=universe,
+                sort_by=sort_by,
+                limit=limit,
+                include_late_volume=include_late_volume,
+            )
+        except Exception as exc:
+            logger.exception("Capital flow radar failed")
+            raise HTTPException(status_code=502, detail=f"资金流向雷达拉取失败：{exc}") from exc
+
+    @app.get("/api/radar/speculative", response_model=SpeculativeRadarResponse)
+    def radar_speculative(
+        limit: int = Query(default=20, ge=5, le=50),
+        exclude_heavyweights: bool = True,
+        include_late_volume: bool = False,
+    ) -> SpeculativeRadarResponse:
+        try:
+            return build_speculative_radar(
+                client=client,
+                limit=limit,
+                exclude_heavyweights=exclude_heavyweights,
+                include_late_volume=include_late_volume,
+            )
+        except Exception as exc:
+            logger.exception("Speculative radar failed")
+            raise HTTPException(status_code=502, detail=f"活跃异动标的拉取失败：{exc}") from exc
 
     @app.get("/api/analyze", response_model=AnalysisResponse)
     def analyze(
