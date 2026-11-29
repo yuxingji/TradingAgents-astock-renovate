@@ -1,30 +1,34 @@
-"""Point-in-time (PIT) empirical statistics & backtest engine (v0.2 Batch 1).
+"""Point-in-time (PIT) empirical statistics & backtest engine (v0.2 Batch 1.5).
 
 Design invariants:
 1. All pattern parameters and execution assumptions live in frozen dataclasses
    (`PatternParams`, `ExecutionParams`) locked BEFORE running backtests.
 2. Every signal function `signal(df, t) -> bool` strictly slices `df.iloc[: t + 1]`
    and NEVER accesses any bar > t (enforced by append-future-bars unit tests).
-3. Realistic A-share execution:
+3. Backtests run on back-adjusted (`hfq`) prices to avoid additive forward-adjusted
+   (`qfq`) near-zero / negative price distortion on high-dividend stocks.
+4. Realistic A-share execution:
    - Signal at close of day `t` -> buy at open of day `t + 1`.
    - If `t + 1` opens at/near the board daily limit-up (+10% / +20% / +30%),
      the order cannot fill and is recorded in `skipped_limit_up`.
    - Two holding horizons (5 and 15 trading days) and two exit variants:
-     hold-to-horizon and stop-loss (checked daily starting `t + 2` per A-share T+1;
-     fill price = `min(stop_price, open[d])` to simulate overnight gap-down /
-     limit-down jumping straight through the stop, plus tracking stop slippage).
+     hold-to-horizon and stop-loss (checked daily starting `t + 2` per A-share T+1).
+   - One-word limit-down lock (`open == high == low <= prev_close * (1 - limit)`):
+     cannot sell on a locked limit-down day; stop-loss carries forward to the
+     first subsequent sellable day (`open[d']`).
+   - Non-locked gap-down stop fills at `min(stop_price, open[d])`, recording
+     exact stop slippage `(fill - stop) / stop * 100`.
    - Round-trip transaction cost = 0.2% (commission + 0.05% sell stamp tax + slippage).
    - 10-day non-overlapping cooldown after each signal.
-4. Mandatory unconditional baseline: same stock, same date range, sampled every
-   10 trading days under identical execution rules -> outputs `pattern - baseline`.
-5. In-sample (2021-2024) vs out-of-sample (2025-2026) split reporting, plus
-   market-veto (`veto_active`) sensitivity backtest on CSI 300 (`000300`).
+5. Clustered-signal uncertainty via deterministic Monthly Block Bootstrap (95% CI),
+   alongside distinct signal dates, top-3-month concentration, date-equal mean,
+   and mean/median diff vs 10-day unconditional baseline.
 """
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
-import math
 from typing import Any, Callable, Literal
 
 import numpy as np
@@ -42,10 +46,10 @@ from renovate.analytics.market_weather import aggregate_market_weather, evaluate
 class PatternParams:
     """Locked rule parameters for Pattern A and Pattern B."""
 
-    # Pattern A: 高开低走不破底 + 温和放量
-    a_ohcl_window: int = 4
-    a_ohcl_min_count: int = 2
-    a_ohcl_min_pct_chg: float = -4.0
+    # Pattern A: 阴线不破底 + 温和放量 (down-candles open > close holding floor + mild vol)
+    a_down_window: int = 4
+    a_down_min_count: int = 2
+    a_down_min_pct_chg: float = -4.0
     a_floor_window: int = 5
     a_prev_low_window: int = 15
     a_floor_tolerance: float = 0.985
@@ -71,6 +75,8 @@ class ExecutionParams:
     round_trip_cost: float = 0.002  # 0.2% round-trip (commission + 0.05% stamp tax + slippage)
     stop_loss_pct: float = 0.08  # 8% stop-loss for stop-loss variant
     warmup_bars: int = 60
+    bootstrap_resamples: int = 2000
+    bootstrap_seed: int = 20261129
     in_sample_start: str = "2021-01-01"
     in_sample_end: str = "2024-12-31"
     out_of_sample_start: str = "2025-01-01"
@@ -139,18 +145,18 @@ def _signal_pattern_a_arrays(
     params: PatternParams = DEFAULT_PATTERN_PARAMS,
 ) -> bool:
     """Array-level PIT implementation of Pattern A (strictly accesses indices <= t)."""
-    min_req = max(params.a_vol_base_window, params.a_floor_window + params.a_prev_low_window, params.a_ohcl_window)
+    min_req = max(params.a_vol_base_window, params.a_floor_window + params.a_prev_low_window, params.a_down_window)
     if t < min_req - 1 or t >= len(closes):
         return False
 
     end = t + 1  # exclusive upper bound; guarantees zero access past t
-    # 1. Repeated open-high/close-low without crash bars
-    s_ohcl = end - params.a_ohcl_window
-    ohcl_count = int(np.sum((opens[s_ohcl:end] > closes[s_ohcl:end]) & (pcts[s_ohcl:end] > params.a_ohcl_min_pct_chg)))
-    if ohcl_count < params.a_ohcl_min_count:
+    # 1. Repeated down-candles (open > close) without crash bars
+    s_down = end - params.a_down_window
+    down_count = int(np.sum((opens[s_down:end] > closes[s_down:end]) & (pcts[s_down:end] > params.a_down_min_pct_chg)))
+    if down_count < params.a_down_min_count:
         return False
 
-    # 2. Holding platform floor (reject negative/zero additive-qfq windows)
+    # 2. Holding platform floor (reject non-positive prices)
     f_start = end - params.a_floor_window
     p_start = f_start - params.a_prev_low_window
     recent_low = float(np.min(lows[f_start:end]))
@@ -208,7 +214,7 @@ def signal_pattern_a(
     t: int,
     params: PatternParams = DEFAULT_PATTERN_PARAMS,
 ) -> bool:
-    """Pattern A: 高开低走不破底 + 温和放量. Strictly uses `df.iloc[: t + 1]`."""
+    """Pattern A: 阴线不破底 + 温和放量. Strictly uses `df.iloc[: t + 1]`."""
     if df is None or t < 0 or t >= len(df):
         return False
     sub = df.iloc[: t + 1]
@@ -234,9 +240,8 @@ _FAST_SIGNAL_MAP: dict[SignalFn, Callable[..., bool]] = {
     signal_pattern_b: _signal_pattern_b_arrays,
 }
 
-
 PATTERN_REGISTRY: dict[str, tuple[str, SignalFn]] = {
-    "pattern_a": ("形态A · 高开低走不破底 + 温和放量", signal_pattern_a),
+    "pattern_a": ("形态A · 阴线不破底 + 温和放量", signal_pattern_a),
     "pattern_b": ("形态B · 极端超跌 + 缩量", signal_pattern_b),
 }
 
@@ -261,44 +266,61 @@ class SimulatedTrade:
     stop_triggered: bool = False
     stop_price: float | None = None
     stop_slippage_pct: float | None = None  # (fill - stop) / stop * 100, <= 0 on gap-through
+    limit_down_blocked_days: int = 0
+    locked_at_exit: bool = False
 
 
 def _is_limit_up_open(prev_close: float, open_price: float, code: str) -> bool:
     if prev_close <= 0:
         return False
     limit = board_limit_pct(code)
-    # 0.3% tolerance for A-share 0.01 RMB rounding on limit prices
     return open_price >= prev_close * (1.0 + limit - 0.003)
 
 
-def _execute_single_trade(
-    df: pd.DataFrame,
+def _is_locked_limit_down(
+    prev_close: float,
+    day_open: float,
+    day_high: float,
+    day_low: float,
+    code: str,
+) -> bool:
+    """True when a bar is locked one-word limit-down (open == high == low == limit-down)."""
+    if prev_close <= 0 or day_open <= 0:
+        return False
+    limit = board_limit_pct(code)
+    is_one_word = abs(day_high - day_low) <= max(day_open * 0.0005, 0.015)
+    at_limit_down = day_open <= prev_close * (1.0 - limit + 0.003)
+    return is_one_word and at_limit_down
+
+
+def _execute_single_trade_arrays(
+    dates: list[str],
+    opens: np.ndarray,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
     code: str,
     signal_idx: int,
     horizon: int,
     use_stop_loss: bool,
     exec_params: ExecutionParams,
 ) -> tuple[SimulatedTrade | None, bool]:
-    """Execute one trade triggered at `signal_idx` close.
-
-    Returns (trade_or_none, skipped_limit_up).
-    """
+    """Execute one trade triggered at `signal_idx` close on pre-extracted arrays."""
     entry_idx = signal_idx + 1
     exit_idx = entry_idx + horizon
-    if exit_idx >= len(df):
+    if exit_idx >= len(closes):
         return None, False
 
-    prev_close = float(df["close"].iloc[signal_idx])
-    entry_open = float(df["open"].iloc[entry_idx])
+    prev_close = float(closes[signal_idx])
+    entry_open = float(opens[entry_idx])
     if prev_close <= 0 or entry_open <= 0:
         return None, False
 
-    # Guard against negative/zero additive forward-adjusted (qfq) prices on high-dividend stocks
-    window_slice = df.iloc[entry_idx : exit_idx + 1]
+    # Reject non-positive prices anywhere in trade window
     if (
-        float(window_slice["open"].min()) <= 0
-        or float(window_slice["low"].min()) <= 0
-        or float(window_slice["close"].min()) <= 0
+        float(np.min(opens[entry_idx : exit_idx + 1])) <= 0
+        or float(np.min(lows[entry_idx : exit_idx + 1])) <= 0
+        or float(np.min(closes[entry_idx : exit_idx + 1])) <= 0
     ):
         return None, False
 
@@ -306,23 +328,66 @@ def _execute_single_trade(
         return None, True
 
     actual_exit_idx = exit_idx
-    exit_price = float(df["close"].iloc[exit_idx])
+    exit_price = float(closes[exit_idx])
     stop_triggered = False
     stop_price: float | None = None
     stop_slippage_pct: float | None = None
+    limit_down_blocked_days = 0
+    locked_at_exit = False
 
     if use_stop_loss:
         stop_price = entry_open * (1.0 - exec_params.stop_loss_pct)
+        stop_pending = False
+        carried_over = False
         # A-share T+1: earliest sellable day is entry_idx + 1
         for d in range(entry_idx + 1, exit_idx + 1):
-            day_low = float(df["low"].iloc[d])
-            if day_low <= stop_price:
-                day_open = float(df["open"].iloc[d])
-                exit_price = min(stop_price, day_open)
+            day_open = float(opens[d])
+            day_high = float(highs[d])
+            day_low = float(lows[d])
+            prior_close = float(closes[d - 1])
+
+            if not stop_pending and day_low <= stop_price:
+                stop_pending = True
+
+            if stop_pending:
+                if _is_locked_limit_down(prior_close, day_open, day_high, day_low, code):
+                    limit_down_blocked_days += 1
+                    carried_over = True
+                    continue
+                # First sellable day:
+                # - If carried over from an earlier locked limit-down, exit at market open.
+                # - Otherwise fill at min(stop_price, day_open) for overnight gap-down.
+                exit_price = day_open if carried_over else min(stop_price, day_open)
                 actual_exit_idx = d
                 stop_triggered = True
                 stop_slippage_pct = round((exit_price / stop_price - 1.0) * 100.0, 3)
                 break
+        else:
+            if stop_pending:
+                # Still locked limit-down through the end of the horizon window;
+                # search past exit_idx for first unlock day, or mark locked_at_exit.
+                unlocked = False
+                for d_ext in range(exit_idx + 1, min(len(closes), exit_idx + 15)):
+                    o_ext = float(opens[d_ext])
+                    h_ext = float(highs[d_ext])
+                    l_ext = float(lows[d_ext])
+                    pc_ext = float(closes[d_ext - 1])
+                    if o_ext <= 0:
+                        break
+                    if _is_locked_limit_down(pc_ext, o_ext, h_ext, l_ext, code):
+                        limit_down_blocked_days += 1
+                        continue
+                    exit_price = o_ext
+                    actual_exit_idx = d_ext
+                    stop_triggered = True
+                    stop_slippage_pct = round((exit_price / stop_price - 1.0) * 100.0, 3)
+                    unlocked = True
+                    break
+                if not unlocked:
+                    locked_at_exit = True
+                    stop_triggered = True
+                    exit_price = float(closes[exit_idx])
+                    stop_slippage_pct = round((exit_price / stop_price - 1.0) * 100.0, 3)
 
     gross_ret = (exit_price / entry_open - 1.0) * 100.0
     net_ret = gross_ret - exec_params.round_trip_cost * 100.0
@@ -330,9 +395,9 @@ def _execute_single_trade(
     trade = SimulatedTrade(
         code=code,
         board=board_group(code),
-        signal_date=str(df["date"].iloc[signal_idx])[:10],
-        entry_date=str(df["date"].iloc[entry_idx])[:10],
-        exit_date=str(df["date"].iloc[actual_exit_idx])[:10],
+        signal_date=dates[signal_idx],
+        entry_date=dates[entry_idx],
+        exit_date=dates[actual_exit_idx],
         entry_price=round(entry_open, 4),
         exit_price=round(exit_price, 4),
         gross_return_pct=round(gross_ret, 3),
@@ -341,6 +406,8 @@ def _execute_single_trade(
         stop_triggered=stop_triggered,
         stop_price=round(stop_price, 4) if stop_price is not None else None,
         stop_slippage_pct=stop_slippage_pct,
+        limit_down_blocked_days=limit_down_blocked_days,
+        locked_at_exit=locked_at_exit,
     )
     return trade, False
 
@@ -362,8 +429,8 @@ def simulate_pattern_trades(
 
     df_sorted = df.sort_values("date").reset_index(drop=True)
     dates = df_sorted["date"].astype(str).str.slice(0, 10).tolist()
+    opens, highs, lows, closes, pcts, vols = _extract_ohlcv_arrays(df_sorted)
     fast_fn = _FAST_SIGNAL_MAP.get(signal_fn)
-    arrays = _extract_ohlcv_arrays(df_sorted) if fast_fn is not None else None
 
     trades: list[SimulatedTrade] = []
     skipped_limit_up = 0
@@ -378,16 +445,16 @@ def simulate_pattern_trades(
         if t - last_signal_idx < exec_params.cooldown_days:
             continue
         fired = (
-            fast_fn(*arrays, t, pattern_params)
-            if (fast_fn is not None and arrays is not None)
+            fast_fn(opens, highs, lows, closes, pcts, vols, t, pattern_params)
+            if fast_fn is not None
             else signal_fn(df_sorted, t, pattern_params)
         )
         if not fired:
             continue
 
         last_signal_idx = t
-        trade, skipped = _execute_single_trade(
-            df_sorted, code, t, horizon, use_stop_loss, exec_params
+        trade, skipped = _execute_single_trade_arrays(
+            dates, opens, highs, lows, closes, code, t, horizon, use_stop_loss, exec_params
         )
         if skipped:
             skipped_limit_up += 1
@@ -412,6 +479,7 @@ def simulate_baseline_trades(
 
     df_sorted = df.sort_values("date").reset_index(drop=True)
     dates = df_sorted["date"].astype(str).str.slice(0, 10).tolist()
+    opens, highs, lows, closes, _, _ = _extract_ohlcv_arrays(df_sorted)
 
     eligible = [
         t
@@ -425,8 +493,8 @@ def simulate_baseline_trades(
     skipped_limit_up = 0
     for idx_pos in range(0, len(eligible), exec_params.cooldown_days):
         t = eligible[idx_pos]
-        trade, skipped = _execute_single_trade(
-            df_sorted, code, t, horizon, use_stop_loss, exec_params
+        trade, skipped = _execute_single_trade_arrays(
+            dates, opens, highs, lows, closes, code, t, horizon, use_stop_loss, exec_params
         )
         if skipped:
             skipped_limit_up += 1
@@ -436,56 +504,125 @@ def simulate_baseline_trades(
     return trades, skipped_limit_up
 
 
+def _monthly_block_bootstrap_ci(
+    trades: list[SimulatedTrade],
+    n_boot: int = 2000,
+    seed: int = 20261129,
+) -> tuple[list[float] | None, str]:
+    """Cluster-robust 95% win-rate CI by resampling whole `YYYY-MM` blocks with replacement."""
+    by_month: dict[str, list[float]] = defaultdict(list)
+    for tr in trades:
+        by_month[tr.signal_date[:7]].append(1.0 if tr.net_return_pct > 0.0 else 0.0)
+
+    months = sorted(by_month.keys())
+    if len(months) >= 3:
+        wins_per_m = np.array([sum(by_month[m]) for m in months], dtype=np.float64)
+        cnt_per_m = np.array([len(by_month[m]) for m in months], dtype=np.float64)
+        rng = np.random.default_rng(seed)
+        idx = rng.integers(0, len(months), size=(n_boot, len(months)))
+        boot_wins = wins_per_m[idx].sum(axis=1)
+        boot_cnts = cnt_per_m[idx].sum(axis=1)
+        boot_rates = (boot_wins / np.maximum(boot_cnts, 1.0)) * 100.0
+        lo, hi = np.percentile(boot_rates, [2.5, 97.5])
+        return [round(float(lo), 1), round(float(hi), 1)], "monthly_block_bootstrap"
+
+    # Fall back to signal-date block bootstrap if fewer than 3 distinct months exist
+    by_day: dict[str, list[float]] = defaultdict(list)
+    for tr in trades:
+        by_day[tr.signal_date].append(1.0 if tr.net_return_pct > 0.0 else 0.0)
+    days = sorted(by_day.keys())
+    if len(days) >= 3:
+        wins_per_d = np.array([sum(by_day[d]) for d in days], dtype=np.float64)
+        cnt_per_d = np.array([len(by_day[d]) for d in days], dtype=np.float64)
+        rng = np.random.default_rng(seed)
+        idx = rng.integers(0, len(days), size=(n_boot, len(days)))
+        boot_rates = (wins_per_d[idx].sum(axis=1) / np.maximum(cnt_per_d[idx].sum(axis=1), 1.0)) * 100.0
+        lo, hi = np.percentile(boot_rates, [2.5, 97.5])
+        return [round(float(lo), 1), round(float(hi), 1)], "daily_block_bootstrap"
+
+    return None, "insufficient_blocks"
+
+
 def summarize_trades(
     trades: list[SimulatedTrade],
     skipped_limit_up: int = 0,
+    exec_params: ExecutionParams = DEFAULT_EXEC_PARAMS,
 ) -> dict[str, Any]:
-    """Compute required distribution stats + 95% SE CI + stop-loss slippage stats."""
+    """Compute distribution stats + monthly block bootstrap 95% CI + clustering diagnostics."""
     n = len(trades)
     if n == 0:
         return {
             "n": 0,
+            "distinct_signal_dates": 0,
+            "distinct_months": 0,
+            "top3_months_share_pct": None,
+            "top3_months": [],
             "skipped_limit_up": skipped_limit_up,
             "insufficient_sample": True,
             "win_rate_pct": None,
-            "win_rate_ci95_pct": None,
+            "win_rate_ci95_range": None,
+            "ci_method": "insufficient_blocks",
             "median_pct": None,
             "mean_pct": None,
+            "date_equal_mean_pct": None,
             "p10_pct": None,
             "worst_pct": None,
             "best_pct": None,
             "stop_triggered_count": 0,
             "stop_triggered_pct": None,
             "stop_gap_through_count": 0,
+            "limit_down_blocked_trades": 0,
             "avg_stop_slippage_pct": None,
             "worst_stop_slippage_pct": None,
             "date_range": None,
         }
 
     rets = np.array([tr.net_return_pct for tr in trades], dtype=np.float64)
-    p = float(np.mean(rets > 0.0))
-    se = math.sqrt(p * (1.0 - p) / n)
-    ci95 = 1.96 * se * 100.0
+    win_rate = float(np.mean(rets > 0.0) * 100.0)
+    ci_range, ci_method = _monthly_block_bootstrap_ci(
+        trades,
+        n_boot=exec_params.bootstrap_resamples,
+        seed=exec_params.bootstrap_seed,
+    )
+
+    # Clustering & equal-date mean diagnostics
+    by_date: dict[str, list[float]] = defaultdict(list)
+    month_counts: Counter[str] = Counter()
+    for tr in trades:
+        by_date[tr.signal_date].append(tr.net_return_pct)
+        month_counts[tr.signal_date[:7]] += 1
+
+    date_means = [float(np.mean(vals)) for vals in by_date.values()]
+    top3 = month_counts.most_common(3)
+    top3_share = round(sum(cnt for _, cnt in top3) / n * 100.0, 1)
 
     stopped = [tr for tr in trades if tr.stop_triggered]
     slips = [tr.stop_slippage_pct for tr in stopped if tr.stop_slippage_pct is not None]
     gap_through = sum(1 for s in slips if s < -0.001)
+    ld_blocked = sum(1 for tr in trades if tr.limit_down_blocked_days > 0)
 
-    sig_dates = sorted(tr.signal_date for tr in trades)
+    sig_dates = sorted(by_date.keys())
     return {
         "n": n,
+        "distinct_signal_dates": len(sig_dates),
+        "distinct_months": len(month_counts),
+        "top3_months_share_pct": top3_share,
+        "top3_months": [[m, c] for m, c in top3],
         "skipped_limit_up": skipped_limit_up,
         "insufficient_sample": False,
-        "win_rate_pct": round(p * 100.0, 1),
-        "win_rate_ci95_pct": round(ci95, 1),
+        "win_rate_pct": round(win_rate, 1),
+        "win_rate_ci95_range": ci_range,
+        "ci_method": ci_method,
         "median_pct": round(float(np.median(rets)), 2),
         "mean_pct": round(float(np.mean(rets)), 2),
+        "date_equal_mean_pct": round(float(np.mean(date_means)), 2),
         "p10_pct": round(float(np.percentile(rets, 10)), 2),
         "worst_pct": round(float(np.min(rets)), 2),
         "best_pct": round(float(np.max(rets)), 2),
         "stop_triggered_count": len(stopped),
         "stop_triggered_pct": round(len(stopped) / n * 100.0, 1),
         "stop_gap_through_count": gap_through,
+        "limit_down_blocked_trades": ld_blocked,
         "avg_stop_slippage_pct": round(float(np.mean(slips)), 2) if slips else 0.0,
         "worst_stop_slippage_pct": round(float(np.min(slips)), 2) if slips else 0.0,
         "date_range": [sig_dates[0], sig_dates[-1]],
@@ -493,11 +630,12 @@ def summarize_trades(
 
 
 def compute_diff_vs_baseline(pattern_stats: dict[str, Any], baseline_stats: dict[str, Any]) -> dict[str, float | None]:
-    """Compute `pattern - baseline` differences across all key return metrics."""
+    """Compute `pattern - baseline` differences across win rate, median, mean, date-equal mean, p10, worst."""
     keys = [
         ("win_rate_pct", "win_rate_pp"),
         ("median_pct", "median_pp"),
         ("mean_pct", "mean_pp"),
+        ("date_equal_mean_pct", "date_equal_mean_pp"),
         ("p10_pct", "p10_pp"),
         ("worst_pct", "worst_pp"),
     ]
@@ -507,6 +645,25 @@ def compute_diff_vs_baseline(pattern_stats: dict[str, Any], baseline_stats: dict
         bv = baseline_stats.get(src)
         out[dst] = round(float(pv) - float(bv), 2) if (pv is not None and bv is not None) else None
     return out
+
+
+def is_edge_confirmed(pattern_stats: dict[str, Any], baseline_stats: dict[str, Any], diff: dict[str, Any]) -> bool:
+    """Strict empirical confirmation gate: requires cluster-robust CI strictly above baseline AND positive mean/median diff."""
+    ci = pattern_stats.get("win_rate_ci95_range")
+    base_wr = baseline_stats.get("win_rate_pct")
+    if (
+        pattern_stats.get("n", 0) < 30
+        or pattern_stats.get("distinct_signal_dates", 0) < 15
+        or not ci
+        or base_wr is None
+    ):
+        return False
+    return (
+        float(ci[0]) > float(base_wr)
+        and (diff.get("mean_pp") or -999) > 0
+        and (diff.get("median_pp") or -999) > 0
+        and (diff.get("date_equal_mean_pp") or -999) > 0
+    )
 
 
 def evaluate_pattern_on_universe(
@@ -558,12 +715,15 @@ def evaluate_pattern_on_universe(
                 base_trades.extend(bt)
                 base_skipped += bs
 
-            pat_summary = summarize_trades(pat_trades, pat_skipped)
-            base_summary = summarize_trades(base_trades, base_skipped)
+            pat_summary = summarize_trades(pat_trades, pat_skipped, exec_params)
+            base_summary = summarize_trades(base_trades, base_skipped, exec_params)
+            diff = compute_diff_vs_baseline(pat_summary, base_summary)
+            confirmed = is_edge_confirmed(pat_summary, base_summary, diff)
             variant_payload: dict[str, Any] = {
                 "pattern": pat_summary,
                 "baseline": base_summary,
-                "diff": compute_diff_vs_baseline(pat_summary, base_summary),
+                "diff": diff,
+                "statistically_confirmed": confirmed,
             }
 
             if include_board_breakdown:
@@ -572,8 +732,8 @@ def evaluate_pattern_on_universe(
                     b_pat = [tr for tr in pat_trades if tr.board == b_grp]
                     b_base = [tr for tr in base_trades if tr.board == b_grp]
                     if b_pat or b_base:
-                        bp_s = summarize_trades(b_pat)
-                        bb_s = summarize_trades(b_base)
+                        bp_s = summarize_trades(b_pat, 0, exec_params)
+                        bb_s = summarize_trades(b_base, 0, exec_params)
                         by_board[b_grp] = {
                             "pattern": bp_s,
                             "baseline": bb_s,
@@ -621,7 +781,6 @@ def evaluate_stock_full_report(
             for split_name, (ds, de) in splits.items()
         }
 
-    # Check whether each pattern fired on latest bar (strictly PIT)
     latest_idx = len(df) - 1
     latest_signals = {
         pkey: bool(fn(df, latest_idx, pattern_params))
@@ -648,16 +807,10 @@ def evaluate_market_veto_sensitivity(
     target_index_code: str = "000300",
     exec_params: ExecutionParams = DEFAULT_EXEC_PARAMS,
 ) -> dict[str, Any]:
-    """Evaluate CSI 300 forward 5d/15d returns when `veto_active` is True vs False.
-
-    Strictly point-in-time: for each trading date `d`, slices every index to
-    `<= d`, runs `evaluate_index_health` + `aggregate_market_weather`, and logs
-    subsequent CSI 300 returns (10-day non-overlapping within each regime).
-    """
+    """Evaluate CSI 300 forward 5d/15d returns when `veto_active` is True vs False."""
     if target_index_code not in index_dfs:
         raise ValueError(f"Missing target index {target_index_code} in index_dfs")
 
-    # Sort & normalize all index DataFrames once
     norm_dfs: dict[str, tuple[str, pd.DataFrame]] = {}
     for code, (name, raw_df) in index_dfs.items():
         sdf = raw_df.sort_values("date").drop_duplicates(subset=["date"], keep="last").reset_index(drop=True)
@@ -665,14 +818,13 @@ def evaluate_market_veto_sensitivity(
 
     _, csi300_df = norm_dfs[target_index_code]
     csi_dates = csi300_df["date"].astype(str).str.slice(0, 10).tolist()
+    csi_opens, csi_highs, csi_lows, csi_closes, _, _ = _extract_ohlcv_arrays(csi300_df)
 
-    # Pre-index each index dataframe by date -> positional row index for fast O(1) PIT slicing
     date_pos_maps: dict[str, dict[str, int]] = {}
     for code, (_, sdf) in norm_dfs.items():
         s_dates = sdf["date"].astype(str).str.slice(0, 10).tolist()
         date_pos_maps[code] = {d: i for i, d in enumerate(s_dates)}
 
-    # Compute daily PIT veto_active series
     veto_flags: list[bool | None] = [None] * len(csi_dates)
     for t in range(exec_params.warmup_bars, len(csi_dates)):
         d = csi_dates[t]
@@ -697,6 +849,10 @@ def evaluate_market_veto_sensitivity(
     report: dict[str, Any] = {
         "target_index": target_index_code,
         "data_date_range": [csi_dates[0], csi_dates[-1]] if csi_dates else None,
+        "interpretation_note": (
+            "无统计证据表明大盘红牌（MA60 破位）能有效预测后续下跌或降低回撤："
+            "各组样本量仅数十笔、置信区间大幅重叠，且 2021–2024 样本内红牌日后续收益并未弱于非红牌日。"
+        ),
         "splits": {},
     }
 
@@ -722,18 +878,22 @@ def evaluate_market_veto_sensitivity(
                 if veto_flags[t] is True:
                     if t - last_v >= exec_params.cooldown_days:
                         last_v = t
-                        tr, _ = _execute_single_trade(csi300_df, target_index_code, t, h, False, exec_params)
+                        tr, _ = _execute_single_trade_arrays(
+                            csi_dates, csi_opens, csi_highs, csi_lows, csi_closes, target_index_code, t, h, False, exec_params
+                        )
                         if tr is not None:
                             veto_trades.append(tr)
                 elif veto_flags[t] is False:
                     if t - last_nv >= exec_params.cooldown_days:
                         last_nv = t
-                        tr, _ = _execute_single_trade(csi300_df, target_index_code, t, h, False, exec_params)
+                        tr, _ = _execute_single_trade_arrays(
+                            csi_dates, csi_opens, csi_highs, csi_lows, csi_closes, target_index_code, t, h, False, exec_params
+                        )
                         if tr is not None:
                             non_veto_trades.append(tr)
 
-            v_sum = summarize_trades(veto_trades)
-            nv_sum = summarize_trades(non_veto_trades)
+            v_sum = summarize_trades(veto_trades, 0, exec_params)
+            nv_sum = summarize_trades(non_veto_trades, 0, exec_params)
             horizon_out[f"{h}d"] = {
                 "veto_active": v_sum,
                 "veto_inactive": nv_sum,

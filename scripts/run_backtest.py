@@ -1,14 +1,13 @@
-"""Reproducible CLI runner for v0.2 Batch 1 empirical backtests.
+"""Reproducible CLI runner for v0.2 Batch 1.5 empirical backtests (back-adjusted hfq).
 
-Runs:
-1. Reference 3 stocks (胜宏科技 300476, 中芯国际 688981, 江波龙 301308):
-   in-sample (2021-2024), out-of-sample (2025-2026), full, hold & stop-loss,
-   with unconditional 10-day baseline & 20cm stop slippage diagnostics.
-2. Current CSI 300 constituents (explicitly noting survivorship bias):
-   in-sample vs out-of-sample aggregated stats + 10cm vs 20cm board breakdown.
-3. Market Veto (`veto_active`) sensitivity test on CSI 300 (`000300`).
+Runs on strictly positive back-adjusted (`hfq`) daily OHLCV to eliminate additive
+forward-adjusted (`qfq`) return distortion on high-dividend stocks:
+1. Reference 3 stocks (胜宏科技 300476, 中芯国际 688981, 江波龙 301308).
+2. Current CSI 300 constituents (noting survivorship bias) with monthly block
+   bootstrap 95% CIs and 10cm/20cm board slippage breakdowns.
+3. Market Veto (`veto_active`) sensitivity study on CSI 300 (`000300`).
 
-Saves structured JSON results to `renovate/data/backtest_results.json`.
+Saves structured JSON results to `reports/backtest_results.json`.
 """
 
 from __future__ import annotations
@@ -44,20 +43,20 @@ REFERENCE_STOCKS: tuple[tuple[str, str], ...] = (
     ("301308", "江波龙"),
 )
 
-DEFAULT_OUTPUT = PROJECT_ROOT / "renovate" / "data" / "backtest_results.json"
+DEFAULT_OUTPUT = PROJECT_ROOT / "reports" / "backtest_results.json"
 
 
-def _fetch_one(client: AShareDataClient, code: str, years: int) -> tuple[str, pd.DataFrame]:
+def _fetch_one_hfq(client: AShareDataClient, code: str, years: int) -> tuple[str, pd.DataFrame]:
     try:
-        df, _ = client.fetch_daily_kline(code=code, years=years)
+        df, _ = client.fetch_daily_kline(code=code, years=years, adjust="hfq")
         return code, df
     except Exception:
         return code, pd.DataFrame()
 
 
-def run_all(output_path: Path = DEFAULT_OUTPUT, max_workers: int = 8, skip_csi300: bool = False) -> dict:
+def run_all(output_path: Path = DEFAULT_OUTPUT, max_workers: int = 12, skip_csi300: bool = False) -> dict:
     client = AShareDataClient()
-    years = 6  # covers 2021-01-01 through 2026-11-29 cleanly
+    years = 6
 
     print("[1/3] Fetching 4 major indices for Market Veto sensitivity study...")
     index_dfs: dict[str, tuple[str, pd.DataFrame]] = {}
@@ -68,25 +67,26 @@ def run_all(output_path: Path = DEFAULT_OUTPUT, max_workers: int = 8, skip_csi30
             is_index=True,
             tencent_symbol=t_sym,
             em_secid=em_secid,
+            adjust="qfq",  # indices have no dividends
         )
         if not df.empty:
             index_dfs[code] = (name, df)
     veto_report = evaluate_market_veto_sensitivity(index_dfs, target_index_code="000300")
 
-    print("[2/3] Evaluating 3 reference stocks (300476, 688981, 301308)...")
+    print("[2/3] Evaluating 3 reference stocks on back-adjusted (hfq) K-lines...")
     ref_reports: dict[str, dict] = {}
     for code, name in REFERENCE_STOCKS:
-        df, _ = client.fetch_daily_kline(code=code, years=years)
+        df, _ = client.fetch_daily_kline(code=code, years=years, adjust="hfq")
         if not df.empty:
             ref_reports[code] = evaluate_stock_full_report(code, name, df)
 
     csi300_report: dict | None = None
     if not skip_csi300:
         members = client.fetch_csi300_constituents()
-        print(f"[3/3] Fetching {len(members)} current CSI 300 constituents ({max_workers} workers)...")
+        print(f"[3/3] Fetching {len(members)} current CSI 300 constituents (hfq, {max_workers} workers)...")
         csi_dfs: dict[str, pd.DataFrame] = {}
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futs = [pool.submit(_fetch_one, client, code, years) for code, _ in members]
+            futs = [pool.submit(_fetch_one_hfq, client, code, years) for code, _ in members]
             done = 0
             for fut in as_completed(futs):
                 code, df = fut.result()
@@ -116,19 +116,42 @@ def run_all(output_path: Path = DEFAULT_OUTPUT, max_workers: int = 8, skip_csi30
                 for split_name, (ds, de) in splits.items()
             }
 
+        # Aggregate empirical worst/avg stop slippage by board from full CSI 300 stop-loss runs
+        board_slippage: dict[str, dict[str, float]] = {}
+        for b_grp in ("10cm", "20cm"):
+            worsts = []
+            avgs = []
+            for pkey in PATTERN_REGISTRY:
+                b_entry = csi_patterns[pkey]["full"]["horizons"]["15d"]["stop_loss"].get("by_board", {}).get(b_grp)
+                if b_entry and b_entry["pattern"]["n"] > 0:
+                    w = b_entry["pattern"].get("worst_stop_slippage_pct")
+                    a = b_entry["pattern"].get("avg_stop_slippage_pct")
+                    if w is not None:
+                        worsts.append(float(w))
+                    if a is not None:
+                        avgs.append(float(a))
+            if worsts:
+                board_slippage[b_grp] = {
+                    "worst_stop_slippage_pct": round(min(worsts), 2),
+                    "avg_stop_slippage_pct": round(sum(avgs) / len(avgs), 2) if avgs else 0.0,
+                }
+
         csi300_report = {
             "universe": "CSI300_CURRENT_CONSTITUENTS",
+            "price_adjustment": "hfq",
             "survivorship_bias_note": (
-                "本统计使用当前沪深300成分股名单回溯 2021–2026 历史数据，存在幸存者偏差"
+                "本统计使用当前沪深300成分股名单回溯 2021–2026 后复权（hfq）历史数据，存在幸存者偏差"
                 "（历史上已被调出指数或退市的成分股未包含在样本中），结果应视为偏乐观上界。"
             ),
             "constituent_total": len(members),
             "constituent_loaded": len(csi_dfs),
+            "empirical_board_stop_slippage": board_slippage,
             "patterns": csi_patterns,
         }
 
     payload = {
         "generated_at": datetime.now(MARKET_TZ).strftime("%Y-%m-%d %H:%M:%S %z"),
+        "price_adjustment": "hfq",
         "params": export_params_metadata(),
         "reference_stocks": ref_reports,
         "csi300_universe": csi300_report,
@@ -142,59 +165,47 @@ def run_all(output_path: Path = DEFAULT_OUTPUT, max_workers: int = 8, skip_csi30
 
 
 def _print_summary(payload: dict) -> None:
-    print("\n================ REFERENCE STOCKS (FULL 2021-2026, HOLD vs BASELINE) ================")
-    for code, rep in payload["reference_stocks"].items():
-        print(f"\n{rep['name']} ({code}, {rep['board']}, range={rep['data_date_range']}):")
-        for pkey in ("pattern_a", "pattern_b"):
-            for split in ("in_sample", "out_of_sample", "full"):
-                sp = rep["patterns"][pkey][split]["horizons"]
-                h5 = sp["5d"]["hold"]
-                h15 = sp["15d"]["hold"]
-                s15 = sp["15d"]["stop_loss"]
-                print(
-                    f"  {pkey} [{split:13s}] "
-                    f"5d: N={h5['pattern']['n']:2d} win={h5['pattern']['win_rate_pct']}%±{h5['pattern']['win_rate_ci95_pct']} "
-                    f"(base {h5['baseline']['win_rate_pct']}%, diff {h5['diff']['win_rate_pp']}pp) | "
-                    f"15d: win={h15['pattern']['win_rate_pct']}% (diff {h15['diff']['win_rate_pp']}pp, worst={h15['pattern']['worst_pct']}%) | "
-                    f"15d-stop8%: win={s15['pattern']['win_rate_pct']}%, worst={s15['pattern']['worst_pct']}%, "
-                    f"stop_slip_worst={s15['pattern']['worst_stop_slippage_pct']}%"
-                )
-
     csi = payload.get("csi300_universe")
     if csi:
-        print(f"\n================ CSI 300 ({csi['constituent_loaded']}/{csi['constituent_total']} loaded) ================")
+        print(f"\n================ CSI 300 ({csi['constituent_loaded']}/{csi['constituent_total']} loaded, hfq) ================")
+        print("Empirical board stop slippage:", csi.get("empirical_board_stop_slippage"))
         for pkey in ("pattern_a", "pattern_b"):
             for split in ("in_sample", "out_of_sample"):
                 sp = csi["patterns"][pkey][split]["horizons"]
-                h5 = sp["5d"]["hold"]
                 h15 = sp["15d"]["hold"]
                 s15 = sp["15d"]["stop_loss"]
+                p = h15["pattern"]
+                b = h15["baseline"]
+                d = h15["diff"]
                 print(
-                    f"  {pkey} [{split:13s}] "
-                    f"5d: N={h5['pattern']['n']:4d} win={h5['pattern']['win_rate_pct']}%±{h5['pattern']['win_rate_ci95_pct']} "
-                    f"(base {h5['baseline']['win_rate_pct']}%, diff {h5['diff']['win_rate_pp']}pp, med_diff {h5['diff']['median_pp']}pp) | "
-                    f"15d: N={h15['pattern']['n']:4d} win={h15['pattern']['win_rate_pct']}%±{h15['pattern']['win_rate_ci95_pct']} "
-                    f"(base {h15['baseline']['win_rate_pct']}%, diff {h15['diff']['win_rate_pp']}pp, p10={h15['pattern']['p10_pct']}%) | "
-                    f"15d-stop8%: med={s15['pattern']['median_pct']}%, worst={s15['pattern']['worst_pct']}%"
+                    f"  {pkey} [{split:13s}] 15d-hold: N={p['n']} dates={p['distinct_signal_dates']} "
+                    f"top3m={p['top3_months_share_pct']}% | win={p['win_rate_pct']}% CI={p['win_rate_ci95_range']} "
+                    f"(base {b['win_rate_pct']}%) | mean_diff={d['mean_pp']:+.2f}pp med_diff={d['median_pp']:+.2f}pp "
+                    f"date_eq_mean={p['date_equal_mean_pct']}% | confirmed={h15['statistically_confirmed']} | "
+                    f"15d-stop8%: worst={s15['pattern']['worst_pct']}%, ld_blocked={s15['pattern']['limit_down_blocked_trades']}"
                 )
 
-    veto = payload["market_veto_sensitivity"]
-    print("\n================ MARKET VETO SENSITIVITY (CSI 300 000300) ================")
-    for split in ("in_sample", "out_of_sample", "full"):
-        sp = veto["splits"][split]
-        h5 = sp["horizons"]["5d"]
-        h15 = sp["horizons"]["15d"]
-        print(
-            f"  [{split:13s}] veto_days={sp['veto_active_days']}/{sp['total_trading_days']} ({sp['veto_active_pct']}%) | "
-            f"5d veto={h5['veto_active']['win_rate_pct']}% (med {h5['veto_active']['median_pct']}%) vs normal={h5['veto_inactive']['win_rate_pct']}% (med {h5['veto_inactive']['median_pct']}%) | "
-            f"15d veto={h15['veto_active']['win_rate_pct']}% (med {h15['veto_active']['median_pct']}%) vs normal={h15['veto_inactive']['win_rate_pct']}% (med {h15['veto_inactive']['median_pct']}%)"
-        )
+    print("\n================ REFERENCE STOCKS (hfq, 15d hold & stop8%) ================")
+    for code, rep in payload["reference_stocks"].items():
+        print(f"{rep['name']} ({code}, {rep['board']}):")
+        for pkey in ("pattern_a", "pattern_b"):
+            for split in ("in_sample", "out_of_sample"):
+                sp = rep["patterns"][pkey][split]["horizons"]
+                h15 = sp["15d"]["hold"]
+                s15 = sp["15d"]["stop_loss"]
+                p = h15["pattern"]
+                d = h15["diff"]
+                print(
+                    f"  {pkey} [{split:13s}] N={p['n']:2d} win={p['win_rate_pct']}% CI={p['win_rate_ci95_range']} "
+                    f"mean_diff={d['mean_pp']}pp med_diff={d['median_pp']}pp | "
+                    f"stop8% worst={s15['pattern']['worst_pct']}% slip_worst={s15['pattern']['worst_stop_slippage_pct']}%"
+                )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run reproducible v0.2 Batch 1 backtests.")
+    parser = argparse.ArgumentParser(description="Run reproducible v0.2 Batch 1.5 backtests (hfq).")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
-    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--workers", type=int, default=12)
     parser.add_argument("--skip-csi300", action="store_true")
     args = parser.parse_args()
     payload = run_all(output_path=args.output, max_workers=args.workers, skip_csi300=args.skip_csi300)

@@ -294,3 +294,77 @@ def test_negative_qfq_prices_are_skipped_cleanly():
     assert trades == []
     base_trades, _ = simulate_baseline_trades(df, "601919", horizon=5, use_stop_loss=True)
     assert all(tr.net_return_pct > -100.0 for tr in base_trades)
+
+
+def test_one_word_limit_down_blocks_stop_loss_until_next_sellable_day():
+    """On a locked one-word limit-down day, stop-loss cannot fill; it must carry forward to next openable day."""
+    n = 95
+    opens = [10.0] * n
+    highs = [10.2] * n
+    lows = [9.8] * n
+    closes = [10.0] * n
+    vols = [100000.0] * n
+
+    for i in (64, 65):
+        opens[i] = 10.15
+        closes[i] = 10.00
+        highs[i] = 10.20
+        lows[i] = 9.90
+        vols[i] = 200000.0
+
+    # Buy at day 66 open = 10.00 (stop at 9.20)
+    opens[66] = 10.00
+    closes[66] = 10.00
+    # Day 67: locked one-word -10% limit-down at 9.00 (open == high == low == 9.00) -> CANNOT sell!
+    opens[67] = highs[67] = lows[67] = closes[67] = 9.00
+    # Day 68: opens at 8.30 and trades (high > low) -> first sellable day, exits at 8.30!
+    opens[68] = 8.30
+    highs[68] = 8.50
+    lows[68] = 8.15
+    closes[68] = 8.40
+
+    df = _make_df(opens, highs, lows, closes, vols)
+    trades, _ = simulate_pattern_trades(
+        df, code="600519", signal_fn=signal_pattern_a, horizon=5, use_stop_loss=True
+    )
+    assert len(trades) == 1
+    tr = trades[0]
+    assert tr.stop_triggered is True
+    assert tr.limit_down_blocked_days == 1
+    assert tr.exit_date == df.iloc[68]["date"]
+    assert tr.exit_price == 8.30
+
+
+def test_monthly_block_bootstrap_reports_cluster_diagnostics():
+    """Monthly block bootstrap must report CI range, distinct signal dates, top-3-month share & date-equal mean."""
+    from renovate.analytics.backtest import SimulatedTrade
+
+    trades = []
+    # 60 trades clustered across 6 months (10 per month on 2 dates each)
+    for m_idx in range(1, 7):
+        for d_day in (5, 18):
+            for s in range(5):
+                ret = 3.0 if (m_idx % 2 == 1) else -2.0
+                trades.append(
+                    SimulatedTrade(
+                        code=f"60000{s}",
+                        board="10cm",
+                        signal_date=f"2025-0{m_idx}-{d_day:02d}",
+                        entry_date=f"2025-0{m_idx}-{d_day+1:02d}",
+                        exit_date=f"2025-0{m_idx}-{d_day+6:02d}",
+                        entry_price=10.0,
+                        exit_price=10.0 * (1 + ret / 100.0),
+                        gross_return_pct=ret + 0.2,
+                        net_return_pct=ret,
+                        horizon=5,
+                    )
+                )
+    summary = summarize_trades(trades)
+    assert summary["ci_method"] == "monthly_block_bootstrap"
+    assert summary["distinct_signal_dates"] == 12
+    assert summary["distinct_months"] == 6
+    assert summary["top3_months_share_pct"] == 50.0
+    assert summary["win_rate_ci95_range"] is not None
+    lo, hi = summary["win_rate_ci95_range"]
+    assert 0.0 <= lo <= summary["win_rate_pct"] <= hi <= 100.0
+    assert summary["date_equal_mean_pct"] == 0.5

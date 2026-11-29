@@ -285,16 +285,25 @@ class AShareDataClient:
         is_index: bool = False,
         tencent_symbol: str | None = None,
         em_secid: str | None = None,
+        adjust: str = "qfq",
     ) -> tuple[pd.DataFrame, bool]:
-        """Fetch forward-adjusted daily OHLCV + turnover_pct up to `as_of_date`.
+        """Fetch adjusted daily OHLCV + turnover_pct up to `as_of_date`.
+
+        Args:
+            adjust: ``"qfq"`` (forward-adjusted, default for charting/CYQ) or
+                ``"hfq"`` (back-adjusted, strictly positive, required for
+                undistorted historical backtest percentage returns).
 
         Returns:
             (df, turnover_estimated)
             Columns: date, open, high, low, close, volume, amount, pct_chg, turnover_pct
         """
+        if adjust not in ("qfq", "hfq"):
+            raise ValueError(f"Unsupported adjust mode: {adjust!r} (expected 'qfq' or 'hfq')")
         cutoff = parse_as_of_date(as_of_date)
         hist = is_historical_date(cutoff)
-        cache_key = f"kline:{'idx:' if is_index else ''}{code}:{cutoff if hist else 'latest'}:{years}y"
+        adj_suffix = "" if adjust == "qfq" else f":{adjust}"
+        cache_key = f"kline:{'idx:' if is_index else ''}{code}{adj_suffix}:{cutoff if hist else 'latest'}:{years}y"
         cached = self.cache.get(cache_key)
         turnover_estimated = False
 
@@ -304,7 +313,7 @@ class AShareDataClient:
         else:
             df = pd.DataFrame()
             end_str = cutoff.replace("-", "") if hist else "20500101"
-            # Primary: Eastmoney push2his (gives exact forward-adjusted OHLCV + real daily turnover_pct!)
+            # Primary: Eastmoney push2his (gives exact adjusted OHLCV + real daily turnover_pct!)
             # Check cooldown under lock so concurrent worker threads don't stampede a dead endpoint.
             try_em = False
             with self._em_lock:
@@ -313,18 +322,18 @@ class AShareDataClient:
             if try_em:
                 try:
                     secid = em_secid or get_em_secid(code)
-                    df = self._fetch_em_kline(secid=secid, limit=years * 260, end_date_yyyymmdd=end_str)
+                    df = self._fetch_em_kline(secid=secid, limit=years * 260, end_date_yyyymmdd=end_str, adjust=adjust)
                 except Exception as exc:
                     logger.warning("Eastmoney kline failed for %s (cooling down 5m): %s", code, exc)
                     with self._em_lock:
                         self._em_kline_cooldown_until = time.time() + 300.0
 
-            # Fallback: Tencent fqkline (extremely reliable, forward-adjusted)
+            # Fallback: Tencent fqkline (extremely reliable, supports both qfq & hfq)
             if df.empty:
                 try:
                     sym = tencent_symbol or f"{get_market_prefix(code)}{code}"
                     anchor_d = datetime.strptime(cutoff, "%Y-%m-%d").date() if hist else market_today()
-                    df = self._fetch_tencent_kline(sym=sym, years=years, end_date=anchor_d)
+                    df = self._fetch_tencent_kline(sym=sym, years=years, end_date=anchor_d, adjust=adjust)
                     if not df.empty and not is_index:
                         df, turnover_estimated = self._estimate_turnover_from_quote(code, df)
                 except Exception as exc:
@@ -348,7 +357,14 @@ class AShareDataClient:
         df = df.sort_values("date").drop_duplicates(subset=["date"], keep="last").reset_index(drop=True)
         return df, turnover_estimated
 
-    def _fetch_em_kline(self, secid: str, limit: int = 1000, end_date_yyyymmdd: str = "20500101") -> pd.DataFrame:
+    def _fetch_em_kline(
+        self,
+        secid: str,
+        limit: int = 1000,
+        end_date_yyyymmdd: str = "20500101",
+        adjust: str = "qfq",
+    ) -> pd.DataFrame:
+        fqt = "2" if adjust == "hfq" else "1"
         resp = self._em_get(
             "https://push2his.eastmoney.com/api/qt/stock/kline/get",
             params={
@@ -356,7 +372,7 @@ class AShareDataClient:
                 "fields1": "f1,f2,f3,f4,f5,f6",
                 "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
                 "klt": "101",  # daily
-                "fqt": "1",  # forward adjusted (前复权)
+                "fqt": fqt,  # 1=forward adjusted (前复权), 2=back adjusted (后复权)
                 "end": end_date_yyyymmdd,
                 "lmt": str(limit),
                 "ut": _EM_UT,
@@ -388,10 +404,17 @@ class AShareDataClient:
             )
         return pd.DataFrame(rows)
 
-    def _fetch_tencent_kline(self, sym: str, years: int = 4, end_date: date | None = None) -> pd.DataFrame:
+    def _fetch_tencent_kline(
+        self,
+        sym: str,
+        years: int = 4,
+        end_date: date | None = None,
+        adjust: str = "qfq",
+    ) -> pd.DataFrame:
         end_d = end_date or market_today()
         start_d = end_d - timedelta(days=years * 366)
-        # Tencent returns up to ~640 bars per request; chunk by 2-year windows to get full 4 years
+        day_field = "hfqday" if adjust == "hfq" else "qfqday"
+        # Tencent returns up to ~640 bars per request; chunk by 2-year windows to get full history
         all_rows: list[dict[str, Any]] = []
         cursor = start_d
         while cursor < end_d:
@@ -399,14 +422,14 @@ class AShareDataClient:
             resp = self._session.get(
                 "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
                 params={
-                    "param": f"{sym},day,{cursor.strftime('%Y-%m-%d')},{chunk_end.strftime('%Y-%m-%d')},640,qfq"
+                    "param": f"{sym},day,{cursor.strftime('%Y-%m-%d')},{chunk_end.strftime('%Y-%m-%d')},640,{adjust}"
                 },
                 timeout=12.0,
             )
             resp.raise_for_status()
             payload = resp.json()
             stock_node = (payload.get("data") or {}).get(sym) or {}
-            bars = stock_node.get("qfqday") or stock_node.get("day") or []
+            bars = stock_node.get(day_field) or stock_node.get("day") or []
             for bar in bars:
                 if len(bar) < 6:
                     continue
