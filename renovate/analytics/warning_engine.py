@@ -39,11 +39,11 @@ from renovate.data.models import (
 DEFAULT_BACKTEST_REPORT_PATH = Path(__file__).resolve().parent.parent.parent / "reports" / "backtest_results.json"
 _REPORT_CACHE: dict[str, tuple[int, dict[str, Any]]] = {}
 
-# Fallback empirical board stop-loss slippage magnitudes (positive %, used only if report file is absent)
-_DEFAULT_BOARD_SLIPPAGE: dict[str, tuple[float, float]] = {
-    "10cm": (0.18, 8.0),
-    "20cm": (0.20, 9.1),
-    "30cm": (0.30, 12.0),
+# Fallback empirical board stop-loss slippage magnitudes: (p95, avg, worst) positive %
+_DEFAULT_BOARD_SLIPPAGE: dict[str, tuple[float, float, float]] = {
+    "10cm": (0.87, 0.15, 18.45),
+    "20cm": (1.04, 0.18, 16.08),
+    "30cm": (1.50, 0.30, 20.0),
 }
 
 _REGIME_CAP_FALLBACK: dict[str, float] = {
@@ -112,19 +112,82 @@ def _compute_atr14_pct(df: pd.DataFrame) -> float:
 def _lookup_board_slippage(
     b_group: Literal["10cm", "20cm", "30cm"],
     report: dict[str, Any] | None,
-) -> tuple[float, float]:
-    """Return positive magnitudes (avg_slippage_pct, worst_slippage_pct) for board group."""
-    default_avg, default_worst = _DEFAULT_BOARD_SLIPPAGE.get(b_group, (0.20, 9.0))
+) -> tuple[float, float, float]:
+    """Return positive magnitudes (p95_slippage_pct, avg_slippage_pct, worst_slippage_pct) for board group."""
+    default_p95, default_avg, default_worst = _DEFAULT_BOARD_SLIPPAGE.get(b_group, (0.80, 0.20, 12.0))
     if not report:
-        return default_avg, default_worst
+        return default_p95, default_avg, default_worst
     csi = report.get("csi300_universe") or {}
     board_map = csi.get("empirical_board_stop_slippage") or {}
     entry = board_map.get(b_group)
     if not entry:
-        return default_avg, default_worst
+        return default_p95, default_avg, default_worst
+    p95_mag = abs(float(entry.get("p95_stop_slippage_pct", default_p95)))
     avg_mag = abs(float(entry.get("avg_stop_slippage_pct", default_avg)))
     worst_mag = abs(float(entry.get("worst_stop_slippage_pct", default_worst)))
-    return round(avg_mag, 2), round(worst_mag, 2)
+    return round(p95_mag, 2), round(avg_mag, 2), round(worst_mag, 2)
+
+
+def _find_overhead_targets(
+    cyq_mid: CyqTimeframeResult,
+    latest_close: float,
+    resistance_zone: tuple[float, float] | None,
+    cum_threshold_pct: float = 8.0,
+    cum_t2_threshold_pct: float = 20.0,
+) -> tuple[float | None, float | None, Literal["cyq_cumulative_trap", "cyq_resistance_peak", "resistance_zone", "none"]]:
+    """Find nearest overhead resistance using cumulative trapped-chip mass (>=8%) plus CYQ peaks.
+
+    Scanning cumulative trapped chips from current price upward prevents R:R inflation
+    when heavy overhead chip piles sit below the highest named peak in `peak_zones`.
+    """
+    min_above = latest_close * 1.005
+    cum_t1: float | None = None
+    cum_t2: float | None = None
+    cum_pct = 0.0
+    for p, b in zip(cyq_mid.price_grid, cyq_mid.latest.bins):
+        if p <= min_above:
+            continue
+        cum_pct += float(b)
+        if cum_t1 is None and cum_pct >= cum_threshold_pct:
+            cum_t1 = round(float(p), 2)
+        if cum_t2 is None and cum_pct >= cum_t2_threshold_pct:
+            cum_t2 = round(float(p), 2)
+            break
+
+    target_peaks = sorted(
+        [round(float(z.price), 2) for z in cyq_mid.peak_zones if z.kind == "resistance" and z.price > min_above]
+    )
+
+    target_source: Literal["cyq_cumulative_trap", "cyq_resistance_peak", "resistance_zone", "none"] = "none"
+    target_1: float | None = None
+    if cum_t1 is not None and target_peaks:
+        if cum_t1 <= target_peaks[0]:
+            target_1 = cum_t1
+            target_source = "cyq_cumulative_trap"
+        else:
+            target_1 = target_peaks[0]
+            target_source = "cyq_resistance_peak"
+    elif cum_t1 is not None:
+        target_1 = cum_t1
+        target_source = "cyq_cumulative_trap"
+    elif target_peaks:
+        target_1 = target_peaks[0]
+        target_source = "cyq_resistance_peak"
+    elif resistance_zone and resistance_zone[0] > min_above:
+        target_1 = round(float(resistance_zone[0]), 2)
+        target_source = "resistance_zone"
+
+    target_2: float | None = None
+    if target_1 is not None:
+        higher_peaks = [p for p in target_peaks if p > target_1 * 1.03]
+        if higher_peaks:
+            target_2 = higher_peaks[0]
+        elif cum_t2 is not None and cum_t2 > target_1 * 1.05:
+            target_2 = cum_t2
+        elif resistance_zone and resistance_zone[1] > target_1 * 1.05:
+            target_2 = round(float(resistance_zone[1]), 2)
+
+    return target_1, target_2, target_source
 
 
 def _evaluate_historical_patterns(
@@ -487,6 +550,7 @@ def evaluate_risk_dashboard(
     position_pct: float | None = None,
     code: str = "",
     backtest_report: dict[str, Any] | None = None,
+    pattern_df: pd.DataFrame | None = None,
 ) -> RiskDashboard:
     """Run deterministic risk, R:R, position-cap, and empirical pattern evaluation."""
     cyq_long = cyq_map["long"]
@@ -782,22 +846,8 @@ def evaluate_risk_dashboard(
     stop_floor_enforced = raw_stop > ceiling_stop
     invalidation_price = round(min(max(raw_stop, floor_stop), ceiling_stop), 2)
 
-    # Risk / Reward plan (backend source of truth)
-    target_peaks = sorted(
-        [z.price for z in cyq_mid.peak_zones if z.kind == "resistance" and z.price > latest_close * 1.005]
-    )
-    target_source: Literal["cyq_resistance_peak", "resistance_zone", "none"] = "none"
-    if target_peaks:
-        target_source = "cyq_resistance_peak"
-        target_1 = round(target_peaks[0], 2)
-        target_2 = round(target_peaks[1], 2) if len(target_peaks) >= 2 else None
-    elif resistance_zone and resistance_zone[0] > latest_close * 1.005:
-        target_source = "resistance_zone"
-        target_1 = round(resistance_zone[0], 2)
-        target_2 = round(resistance_zone[1], 2) if resistance_zone[1] > resistance_zone[0] * 1.005 else None
-    else:
-        target_1 = None
-        target_2 = None
+    # Risk / Reward plan (backend source of truth: cumulative >=8% overhead trapped chips + CYQ peaks)
+    target_1, target_2, target_source = _find_overhead_targets(cyq_mid, latest_close, resistance_zone)
 
     lower_peaks = sorted(
         [z.price for z in cyq_mid.peak_zones if z.price < latest_close * 0.995],
@@ -841,10 +891,11 @@ def evaluate_risk_dashboard(
     report = backtest_report if backtest_report is not None else _load_backtest_report()
 
     # Position sizing plan: min(market_regime_cap, 1% risk budget / effective_risk_dist)
+    # Uses p95 slippage of triggered stops per board (not average over ~90% zero-slip stops, not 1-trade outlier)
     b_name, b_group, b_limit = _board_meta(code)
-    emp_avg_slip, emp_worst_slip = _lookup_board_slippage(b_group, report)
+    emp_p95_slip, emp_avg_slip, emp_worst_slip = _lookup_board_slippage(b_group, report)
     base_risk_dist_pct = max(downside_pct or 0.0, atr14_pct_val)
-    effective_risk_dist_pct = round(base_risk_dist_pct + emp_avg_slip, 2)
+    effective_risk_dist_pct = round(base_risk_dist_pct + emp_p95_slip, 2)
     risk_per_trade_pct = 1.0
     risk_budget_cap_pct = (
         round(min(100.0, (risk_per_trade_pct / (effective_risk_dist_pct / 100.0))), 1)
@@ -873,7 +924,7 @@ def evaluate_risk_dashboard(
             binding_constraint = "market_regime"
         sizing_reasons = [
             f"大盘环境（{market_weather.regime_label}）对应上限 {market_regime_cap_pct:.0f}%",
-            f"有效止损风险距离 {effective_risk_dist_pct:.2f}%（止损/ATR14 {base_risk_dist_pct:.2f}% + 板块均值滑点 {emp_avg_slip:.2f}%），按单笔亏损 ≤1% 对应仓位 {risk_budget_cap_pct:.1f}%",
+            f"有效止损风险距离 {effective_risk_dist_pct:.2f}%（止损/ATR14 {base_risk_dist_pct:.2f}% + {b_group}板块止损滑点P95 {emp_p95_slip:.2f}%），按单笔亏损 ≤1% 对应仓位 {risk_budget_cap_pct:.1f}%",
             f"取较小值 -> 单票仓位上限 {max_position_pct:.1f}%",
         ]
 
@@ -884,7 +935,7 @@ def evaluate_risk_dashboard(
     )
     board_warning = (
         f"{b_name} ±{b_limit}% 涨跌幅，隔夜跳空可能直接穿越止损位"
-        f"（沪深300后复权回测该板块历史最大止损滑点 {emp_worst_slip:.1f}%）"
+        f"（沪深300后复权回测该板块止损滑点P95 {emp_p95_slip:.2f}%，历史最差 {emp_worst_slip:.1f}%）"
         if b_limit >= 20
         else None
     )
@@ -898,6 +949,7 @@ def evaluate_risk_dashboard(
         board_name=b_name,
         board_group=b_group,
         board_limit_pct=b_limit,
+        empirical_p95_slippage_pct=emp_p95_slip,
         empirical_avg_slippage_pct=emp_avg_slip,
         empirical_worst_slippage_pct=emp_worst_slip,
         stress_loss_at_cap_pct=stress_loss_at_cap_pct,
@@ -907,8 +959,10 @@ def evaluate_risk_dashboard(
         reasons=sizing_reasons,
     )
 
-    # Historical pattern stats (strictly matched on latest bar; never emits "机会" labels)
-    historical_patterns, historical_patterns_summary = _evaluate_historical_patterns(df, report)
+    # Historical pattern stats: run on back-adjusted `pattern_df` (hfq) when provided so live
+    # signal detection matches the hfq backtest exactly; never emits "机会" labels.
+    pat_src = pattern_df if (pattern_df is not None and not pattern_df.empty) else df
+    historical_patterns, historical_patterns_summary = _evaluate_historical_patterns(pat_src, report)
 
     # Overall status light (v0.2口径: weak market lowers cap to 10%, ONLY acute crash locks cap to 0%)
     stock_red_count = sum(

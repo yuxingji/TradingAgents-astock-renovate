@@ -116,24 +116,20 @@ def run_all(output_path: Path = DEFAULT_OUTPUT, max_workers: int = 12, skip_csi3
                 for split_name, (ds, de) in splits.items()
             }
 
-        # Aggregate empirical worst/avg stop slippage by board from full CSI 300 stop-loss runs
-        board_slippage: dict[str, dict[str, float]] = {}
+        # Aggregate empirical p95/avg/worst stop slippage by board from unbiased full-window
+        # CSI 300 15d stop-loss baseline (all triggered stops across all 300 stocks, no pattern skew)
+        board_slippage: dict[str, dict[str, float | int | str]] = {}
+        ref_by_board = csi_patterns["pattern_a"]["full"]["horizons"]["15d"]["stop_loss"].get("by_board", {})
         for b_grp in ("10cm", "20cm"):
-            worsts = []
-            avgs = []
-            for pkey in PATTERN_REGISTRY:
-                b_entry = csi_patterns[pkey]["full"]["horizons"]["15d"]["stop_loss"].get("by_board", {}).get(b_grp)
-                if b_entry and b_entry["pattern"]["n"] > 0:
-                    w = b_entry["pattern"].get("worst_stop_slippage_pct")
-                    a = b_entry["pattern"].get("avg_stop_slippage_pct")
-                    if w is not None:
-                        worsts.append(float(w))
-                    if a is not None:
-                        avgs.append(float(a))
-            if worsts:
+            b_entry = ref_by_board.get(b_grp)
+            if b_entry and b_entry["baseline"]["stop_triggered_count"] > 0:
+                b_stats = b_entry["baseline"]
                 board_slippage[b_grp] = {
-                    "worst_stop_slippage_pct": round(min(worsts), 2),
-                    "avg_stop_slippage_pct": round(sum(avgs) / len(avgs), 2) if avgs else 0.0,
+                    "p95_stop_slippage_pct": float(b_stats.get("p95_stop_slippage_pct", 0.0)),
+                    "avg_stop_slippage_pct": float(b_stats.get("avg_stop_slippage_pct", 0.0)),
+                    "worst_stop_slippage_pct": float(b_stats.get("worst_stop_slippage_pct", 0.0)),
+                    "triggered_stop_count": int(b_stats.get("stop_triggered_count", 0)),
+                    "source": "csi300_baseline_15d_stop8_full",
                 }
 
         csi300_report = {

@@ -368,3 +368,43 @@ def test_monthly_block_bootstrap_reports_cluster_diagnostics():
     lo, hi = summary["win_rate_ci95_range"]
     assert 0.0 <= lo <= summary["win_rate_pct"] <= hi <= 100.0
     assert summary["date_equal_mean_pct"] == 0.5
+
+
+def test_p95_stop_slippage_and_strict_confirmation_margin():
+    """p95 slippage must capture real gap risk (not diluted by ~90% zero-slip stops or 1 extreme outlier);
+    is_edge_confirmed must reject a 0.1pp rounding-edge CI margin (e.g. 48.0 vs 47.9)."""
+    from renovate.analytics.backtest import SimulatedTrade, is_edge_confirmed
+
+    # 100 triggered stops: 90 fill at exact stop (0.0%), 9 gap -1.0%..-2.6%, 1 extreme outlier -15.0%
+    slips = [0.0] * 90 + [-1.0, -1.2, -1.4, -1.6, -1.8, -2.0, -2.2, -2.4, -2.6, -15.0]
+    trades = [
+        SimulatedTrade(
+            code="300476",
+            board="20cm",
+            signal_date="2025-05-06",
+            entry_date="2025-05-07",
+            exit_date="2025-05-09",
+            entry_price=100.0,
+            exit_price=92.0 * (1.0 + s / 100.0),
+            gross_return_pct=-8.0 + s,
+            net_return_pct=-8.2 + s,
+            horizon=15,
+            stop_triggered=True,
+            stop_slippage_pct=s,
+        )
+        for s in slips
+    ]
+    summary = summarize_trades(trades)
+    # 5th percentile of signed slippage sits around -1.8%, NOT diluted to ~-0.3% and NOT -15.0%!
+    assert -2.5 <= summary["p95_stop_slippage_pct"] <= -1.5
+    assert summary["worst_stop_slippage_pct"] == -15.0
+
+    # Rounding-edge CI lower bound (48.0 vs baseline 47.9 = 0.1pp) MUST NOT be marked confirmed
+    pat_edge = {"n": 1017, "distinct_signal_dates": 399, "win_rate_ci95_range": [48.0, 59.8]}
+    base_edge = {"win_rate_pct": 47.9}
+    diff_edge = {"mean_pp": 1.45, "median_pp": 1.23, "date_equal_mean_pp": 1.0}
+    assert is_edge_confirmed(pat_edge, base_edge, diff_edge) is False
+
+    # Clear margin (>= 1.0pp above baseline) IS confirmed
+    pat_clear = {"n": 1017, "distinct_signal_dates": 399, "win_rate_ci95_range": [49.5, 61.0]}
+    assert is_edge_confirmed(pat_clear, base_edge, diff_edge) is True

@@ -573,6 +573,7 @@ def summarize_trades(
             "stop_gap_through_count": 0,
             "limit_down_blocked_trades": 0,
             "avg_stop_slippage_pct": None,
+            "p95_stop_slippage_pct": None,
             "worst_stop_slippage_pct": None,
             "date_range": None,
         }
@@ -624,6 +625,7 @@ def summarize_trades(
         "stop_gap_through_count": gap_through,
         "limit_down_blocked_trades": ld_blocked,
         "avg_stop_slippage_pct": round(float(np.mean(slips)), 2) if slips else 0.0,
+        "p95_stop_slippage_pct": round(float(np.percentile(slips, 5)), 2) if slips else 0.0,
         "worst_stop_slippage_pct": round(float(np.min(slips)), 2) if slips else 0.0,
         "date_range": [sig_dates[0], sig_dates[-1]],
     }
@@ -648,7 +650,7 @@ def compute_diff_vs_baseline(pattern_stats: dict[str, Any], baseline_stats: dict
 
 
 def is_edge_confirmed(pattern_stats: dict[str, Any], baseline_stats: dict[str, Any], diff: dict[str, Any]) -> bool:
-    """Strict empirical confirmation gate: requires cluster-robust CI strictly above baseline AND positive mean/median diff."""
+    """Strict empirical confirmation gate: requires cluster-robust CI >= baseline + 1.0pp AND positive mean/median/date-equal diff."""
     ci = pattern_stats.get("win_rate_ci95_range")
     base_wr = baseline_stats.get("win_rate_pct")
     if (
@@ -658,8 +660,9 @@ def is_edge_confirmed(pattern_stats: dict[str, Any], baseline_stats: dict[str, A
         or base_wr is None
     ):
         return False
+    # Require >= 1.0pp margin above baseline so 0.1pp rounding / bootstrap jitter is never called confirmed
     return (
-        float(ci[0]) > float(base_wr)
+        float(ci[0]) >= float(base_wr) + 1.0
         and (diff.get("mean_pp") or -999) > 0
         and (diff.get("median_pp") or -999) > 0
         and (diff.get("date_equal_mean_pp") or -999) > 0

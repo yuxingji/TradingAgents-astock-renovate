@@ -187,7 +187,7 @@ class RiskRewardPlan(BaseModel):
     atr14_pct: float
     stop_in_atr_multiple: float | None = None
     stop_floor_enforced: bool = False
-    target_source: Literal["cyq_resistance_peak", "resistance_zone", "none"] = "none"
+    target_source: Literal["cyq_cumulative_trap", "cyq_resistance_peak", "resistance_zone", "none"] = "none"
 
 
 class PositionSizingPlan(BaseModel):
@@ -199,6 +199,7 @@ class PositionSizingPlan(BaseModel):
     board_name: str
     board_group: Literal["10cm", "20cm", "30cm"]
     board_limit_pct: int
+    empirical_p95_slippage_pct: float = 0.0
     empirical_avg_slippage_pct: float = 0.0
     empirical_worst_slippage_pct: float = 0.0
     stress_loss_at_cap_pct: float | None = None

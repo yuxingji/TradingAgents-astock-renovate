@@ -14,6 +14,9 @@ from renovate.storage.journal import PaperTradeJournal
 
 
 class _StubDataClient:
+    def __init__(self) -> None:
+        self.kline_adjust_calls: list[str] = []
+
     def search_stocks(self, query: str, limit: int = 8):
         return [SearchResult(code="600519", name="贵州茅台", market="SH")]
 
@@ -26,6 +29,8 @@ class _StubDataClient:
         return QuoteSnapshot(code=code, name="贵州茅台", price=1500.0, change_pct=-1.2, turnover_pct=0.8)
 
     def fetch_daily_kline(self, code: str, as_of_date: str | None = None, years: int = 4, **kwargs):
+        if not kwargs.get("is_index"):
+            self.kline_adjust_calls.append(str(kwargs.get("adjust", "qfq")))
         dates = pd.bdate_range("2025-01-02", periods=260)
         base = 3500.0 if kwargs.get("is_index") else 1500.0
         rows = [
@@ -93,10 +98,24 @@ def test_health_index_and_analyze_endpoints(tmp_path: Path):
     assert body["risk"]["risk_reward"]["atr14_pct"] > 0
     assert body["risk"]["position_sizing"] is not None
     assert body["risk"]["position_sizing"]["board_group"] == "10cm"
+    assert body["risk"]["position_sizing"]["empirical_p95_slippage_pct"] > 0
     assert "historical_patterns" in body["risk"]
     assert "historical_patterns_summary" in body["risk"]
     assert "is_acute_crash_day" in body["market_weather"]
     assert "regime_position_cap_pct" in body["market_weather"]
+
+    # Verify /api/analyze requested both qfq (chart/CYQ) and hfq (live pattern check)
+    stub = _StubDataClient()
+    cfg_check = AppConfig(
+        cache_db_path=tmp_path / "cache2.sqlite3",
+        journal_db_path=tmp_path / "journal2.sqlite3",
+        llm_api_key="",
+    )
+    app_check = create_app(config=cfg_check, data_client=stub, journal=PaperTradeJournal(cfg_check.journal_db_path))  # type: ignore[arg-type]
+    r_check = TestClient(app_check).get("/api/analyze?ticker=600519")
+    assert r_check.status_code == 200
+    assert "qfq" in stub.kline_adjust_calls
+    assert "hfq" in stub.kline_adjust_calls
 
     # Reject non-A-share ticker
     r_bad = client.get("/api/analyze?ticker=AAPL")

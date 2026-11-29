@@ -369,3 +369,155 @@ def test_zero_emojis_in_backend_outputs_and_diagnosis_rules():
 
         resp_acute = run_anti_sycophancy_diagnosis(_mk_analysis(_bear_weather()), cfg)
         assert "【系统硬锁】" in resp_acute.action_plan
+
+
+def test_shenghong_1127_regression_target1_uses_cumulative_trapped_chips_and_p95_slippage():
+    """Regression for 胜宏科技 2026-11-27: heavy overhead chip pile at 176-190 sits well below
+    the distant resistance peak at 228.92. target_1 MUST land on the cumulative >=8% chip pile
+    (not jump to 228.92 and inflate R:R), and position sizing MUST add board p95 slippage."""
+    from renovate.data.models import ChipMigration, CyqSnapshot, CyqTimeframeResult, PeakZone
+
+    # Construct CYQ matching 胜宏科技 2026-11-27 structure: close=142.36, 1y avg=164.97,
+    # heavy trapped chips across 176-190 (~9.6%) and distant peak at 228.92 (10.1%).
+    price_grid = [
+        120.0, 126.37, 135.0, 142.36, 145.74, 149.25, 168.08, 172.12,
+        176.26, 180.50, 184.84, 189.29, 203.27, 228.92, 245.84,
+    ]
+    bins = [
+        15.0, 31.4, 10.0, 4.0, 1.98, 0.69, 0.56, 0.66,
+        1.23, 2.47, 2.21, 2.38, 2.50, 14.92, 10.00,
+    ]
+    snap = CyqSnapshot(
+        date="2026-11-27",
+        close=142.36,
+        profit_ratio=60.4,
+        avg_cost=164.97,
+        main_peak_price=126.37,
+        concentration_90=42.0,
+        concentration_70=31.0,
+        p5=120.0,
+        p15=124.0,
+        p50=135.71,
+        p85=234.43,
+        p95=245.84,
+        upper_trap_ratio=2.7,
+        lower_support_ratio=56.4,
+        bins=bins,
+    )
+    mig = ChipMigration(
+        lookback_days=20,
+        low_zone_prev_pct=45.0,
+        low_zone_curr_pct=46.4,
+        low_zone_delta_pct=1.4,
+        high_zone_prev_pct=35.0,
+        high_zone_curr_pct=34.0,
+        high_zone_delta_pct=-1.0,
+        status="neutral",
+        summary="温和换手",
+    )
+    mid_tf = CyqTimeframeResult(
+        key="mid",
+        label="1年",
+        window_bars=250,
+        decay_factor=0.985,
+        price_grid=price_grid,
+        latest=snap,
+        peak_zones=[
+            PeakZone(price=126.37, share_pct=31.4, kind="support"),
+            PeakZone(price=228.92, share_pct=10.1, kind="resistance"),
+        ],
+        migration=mig,
+        history_snapshots=[snap],
+    )
+    cyq_map = {
+        "long": mid_tf.model_copy(update={"key": "long"}),
+        "mid": mid_tf,
+        "short": mid_tf.model_copy(update={"key": "short"}),
+    }
+
+    # Build OHLCV ending at 142.36 with ~8.5% ATR14 (realistic 20cm volatility)
+    dates = pd.bdate_range("2025-06-02", periods=130)
+    rows = []
+    for i in range(130):
+        c = 142.36
+        rows.append(
+            {
+                "date": dates[i].strftime("%Y-%m-%d"),
+                "open": 144.0,
+                "high": 148.5,
+                "low": 136.5,
+                "close": c,
+                "volume": 200000.0,
+                "amount": 2.8e9,
+                "pct_chg": -0.5,
+                "turnover_pct": 4.2,
+            }
+        )
+    df = pd.DataFrame(rows)
+
+    mock_report = {
+        "csi300_universe": {
+            "constituent_loaded": 300,
+            "empirical_board_stop_slippage": {
+                "20cm": {
+                    "p95_stop_slippage_pct": -0.76,
+                    "avg_stop_slippage_pct": -0.15,
+                    "worst_stop_slippage_pct": -15.63,
+                }
+            },
+            "patterns": {},
+        }
+    }
+    risk = evaluate_risk_dashboard(
+        df, _bull_weather(), cyq_map, StockExtras(), code="300476", backtest_report=mock_report
+    )
+    rr = risk.risk_reward
+    assert rr is not None
+    # Cumulative overhead chips reach >=8% at 184.84 (1.98+0.69+0.56+0.66+1.23+2.47+2.21 = 9.80%)
+    # instead of jumping to distant 228.92 peak!
+    assert rr.target_1 == 184.84
+    assert rr.target_2 == 228.92
+    assert rr.target_source == "cyq_cumulative_trap"
+    assert rr.risk_reward_ratio is not None and rr.risk_reward_ratio < 3.6  # far below the old 4.76!
+
+    ps = risk.position_sizing
+    assert ps is not None
+    assert ps.empirical_p95_slippage_pct == 0.76
+    assert ps.effective_risk_dist_pct == round(max(rr.downside_pct or 0.0, rr.atr14_pct) + 0.76, 2)
+
+
+def test_live_pattern_detection_uses_hfq_pattern_df_when_supplied():
+    """When `pattern_df` (hfq) is passed, pattern detection MUST evaluate `pattern_df` rather than `df` (qfq)."""
+    # qfq `df` is flat uptrend (matches neither Pattern A nor Pattern B)
+    df_qfq = _make_df([10.0 + 0.05 * i for i in range(120)])
+    cyq = compute_multi_timeframe_cyq(df_qfq)
+
+    # hfq `pattern_df` triggers Pattern B on the final bar
+    dates = pd.bdate_range("2025-01-02", periods=90)
+    rows = []
+    for i in range(90):
+        c = 100.0 if i < 70 else round(100.0 - (i - 69) * 1.5, 2)
+        v = 100000.0 if i < 89 else 50000.0
+        rows.append(
+            {
+                "date": dates[i].strftime("%Y-%m-%d"),
+                "open": c,
+                "high": round(c * 1.01, 2),
+                "low": round(c * 0.99, 2),
+                "close": c,
+                "volume": v,
+                "amount": 1e8,
+                "pct_chg": 0.0 if i == 0 else -1.5,
+                "turnover_pct": 2.0,
+            }
+        )
+    df_hfq = pd.DataFrame(rows)
+
+    risk_qfq_only = evaluate_risk_dashboard(df_qfq, _bull_weather(), cyq, StockExtras(), code="601919")
+    assert risk_qfq_only.historical_patterns == []
+
+    risk_with_hfq = evaluate_risk_dashboard(
+        df_qfq, _bull_weather(), cyq, StockExtras(), code="601919", pattern_df=df_hfq
+    )
+    assert len(risk_with_hfq.historical_patterns) == 1
+    assert risk_with_hfq.historical_patterns[0].pattern_key == "pattern_b"

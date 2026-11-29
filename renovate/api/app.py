@@ -128,6 +128,17 @@ def create_app(
         weather = build_market_weather(client, as_of_date=cutoff)
         extras = client.fetch_stock_extras(code, as_of_date=cutoff)
         cyq_map = compute_multi_timeframe_cyq(df, turnover_estimated=turnover_estimated)
+
+        # Fetch back-adjusted (hfq) K-line for live pattern detection so it matches
+        # the hfq backtest price basis (reuses the SQLite cache cleanly).
+        pattern_df = None
+        try:
+            hfq_df, _ = client.fetch_daily_kline(code=code, as_of_date=cutoff, years=6, adjust="hfq")
+            if hfq_df is not None and len(hfq_df) >= 10:
+                pattern_df = hfq_df
+        except Exception as exc:
+            logger.warning("Failed to fetch hfq kline for %s pattern check; falling back to qfq: %s", code, exc)
+
         risk = evaluate_risk_dashboard(
             df=df,
             market_weather=weather,
@@ -137,6 +148,7 @@ def create_app(
             user_cost=user_cost,
             position_pct=position_pct,
             code=code,
+            pattern_df=pattern_df,
         )
 
         # Prepare last 180 daily bars + up to 5 years (~265 weeks) of weekly bars (strictly PIT-safe)
