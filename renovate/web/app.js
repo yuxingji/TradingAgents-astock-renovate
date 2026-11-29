@@ -944,6 +944,7 @@ const costKey = (code) => `cyq_cost_${code}`;
 let costEdited = false;
 
 function selectTicker(code) {
+  if (state.view === "radar") setView("stock");
   $("ticker-input").value = code;
   $("cost-input").value = localStorage.getItem(costKey(code)) || "";
   costEdited = false;
@@ -1185,6 +1186,214 @@ function setupSettings() {
   });
 }
 
+/* ---------------- Fund-flow radar ---------------- */
+
+const radar = { core: null, spec: null, universe: "csi300", sort: "net_inflow_5d", pane: "core", seq: 0 };
+
+const yi = (v, d = 2) => (num(v) ? `${v > 0 ? "+" : ""}${v.toFixed(d)}` : "—");
+
+function setView(view) {
+  state.view = view;
+  document.querySelectorAll("#view-tabs .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
+  $("workspace").classList.toggle("hidden", view !== "stock");
+  $("radar-view").classList.toggle("hidden", view !== "radar");
+  const url = new URL(location.href);
+  if (view === "radar") url.searchParams.set("v", "radar");
+  else url.searchParams.delete("v");
+  history.replaceState(null, "", url);
+  if (view === "radar") {
+    if (radar.pane === "core" && !radar.core) loadRadarCore();
+    if (radar.pane === "spec" && !radar.spec) loadRadarSpec();
+  } else {
+    // Charts were laid out while hidden; size them to the visible container.
+    state.klineChart && state.klineChart.resize();
+    state.cyqChart && state.cyqChart.resize();
+  }
+}
+
+function radarLoading(tbodyId, cols, text) {
+  $(tbodyId).innerHTML = `<tr class="r-empty"><td colspan="${cols}">${text}</td></tr>`;
+}
+
+async function radarFetch(url) {
+  const seq = ++radar.seq;
+  setProgress(true);
+  try {
+    const resp = await fetch(url);
+    const body = await resp.json();
+    if (!resp.ok) throw new Error(body.detail || "请求失败");
+    return body;
+  } finally {
+    if (seq === radar.seq) setProgress(false);
+  }
+}
+
+async function loadRadarCore() {
+  const params = new URLSearchParams({ universe: radar.universe, sort_by: radar.sort, limit: "30" });
+  radarLoading("hw-tbody", 10, "加载中，首次约 10 秒…");
+  if (!radar.core) radarLoading("etf-tbody", 9, "加载中…");
+  try {
+    const body = await radarFetch(`/api/radar?${params}`);
+    if (body.universe !== radar.universe || body.sort_by !== radar.sort) return; // superseded
+    radar.core = body;
+    renderRadarCore(body);
+  } catch (err) {
+    radarLoading("hw-tbody", 10, `加载失败：${esc(err.message)}`);
+  }
+}
+
+async function loadRadarSpec() {
+  radarLoading("spec-tbody", 8, "加载中…");
+  try {
+    radar.spec = await radarFetch("/api/radar/speculative?limit=30");
+    renderRadarSpec(radar.spec);
+  } catch (err) {
+    radarLoading("spec-tbody", 8, `加载失败：${esc(err.message)}`);
+  }
+}
+
+function spark(history) {
+  const v = (history || []).map((h) => h.shares_yi).filter(num);
+  if (v.length < 2) return '<span class="muted">—</span>';
+  const w = 64, h = 18;
+  const lo = Math.min(...v), hi = Math.max(...v);
+  const span = hi - lo || 1;
+  const pts = v.map((y, i) => `${((i / (v.length - 1)) * (w - 2) + 1).toFixed(1)},${(h - 2 - ((y - lo) / span) * (h - 4)).toFixed(1)}`).join(" ");
+  const color = v[v.length - 1] >= v[0] ? C.up || "#f23645" : C.down || "#089981";
+  return `<svg class="spark" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.2"/></svg>`;
+}
+
+function renderRadarCore(r) {
+  $("radar-time").textContent = `更新 ${String(r.generated_at).slice(5, 16)}`;
+  const e = r.etf_summary;
+  $("etf-asof").textContent = e.as_of_date ? `份额日期 ${e.as_of_date}` : "";
+
+  const n = e.etfs.length;
+  const kpi = (k, v, unit, sub) =>
+    `<div class="r-kpi"><span class="r-kpi-k">${k}</span><span class="r-kpi-v ${dirCls(v)}">${yi(v)}<small>${unit}</small></span><span class="r-kpi-s">${sub}</span></div>`;
+  $("etf-kpis").innerHTML = [
+    kpi("当日份额变化", e.total_share_change_1d_yi, "亿份", `覆盖 ${e.covered_1d_count}/${n} 只`),
+    kpi("当日估算净申购", e.total_est_net_flow_1d_yi, "亿元", "份额变化 × 最新价"),
+    kpi("5 日份额变化", e.total_share_change_5d_yi, "亿份", `覆盖 ${e.covered_5d_count}/${n} 只`),
+    kpi("5 日估算净申购", e.total_est_net_flow_5d_yi, "亿元", "份额变化 × 最新价"),
+  ].join("");
+
+  $("etf-tbody").innerHTML = e.etfs
+    .map(
+      (x) => `<tr title="${esc(x.data_source)}">
+      <td class="stk"><b>${esc(x.name)}</b><span>${x.code}</span></td>
+      <td class="muted">${esc(x.index_tracked)}</td>
+      <td class="num">${fx(x.shares_yi)}</td>
+      <td class="num ${dirCls(x.share_change_1d_yi)}">${yi(x.share_change_1d_yi)}</td>
+      <td class="num ${dirCls(x.share_change_5d_yi)}">${yi(x.share_change_5d_yi)}</td>
+      <td class="num ${dirCls(x.est_net_flow_1d_yi)}">${yi(x.est_net_flow_1d_yi)}</td>
+      <td class="num ${dirCls(x.est_net_flow_5d_yi)}">${yi(x.est_net_flow_5d_yi)}</td>
+      <td class="num">${fx(x.aum_yi, 0)}</td>
+      <td class="num">${x.data_note ? `<span class="muted" title="${esc(clean(x.data_note))}">累积中</span>` : spark(x.history)}</td>
+    </tr>`
+    )
+    .join("");
+  const szPending = e.etfs.some((x) => x.data_note);
+  $("etf-note").textContent = [clean(e.proxy_note), szPending ? "深市 ETF 交易所只公布最新份额，日度变化需本地逐日积累后才显示。" : ""]
+    .filter(Boolean)
+    .join(" ");
+
+  const rows = r.heavyweight_flows;
+  if (!rows.length) {
+    radarLoading("hw-tbody", 10, radar.sort === "quiet_accumulation" ? "当前没有符合条件的股票。" : "暂无数据。");
+  } else {
+    $("hw-tbody").innerHTML = rows
+      .map((x) => {
+        const late = x.late_session;
+        const lateTxt = late && num(late.late_30m_vol_ratio) ? `${fx(late.late_30m_vol_ratio)}×` : "—";
+        const tags = [];
+        if (x.is_quiet_consolidation) tags.push('<span class="tag">放量未大涨</span>');
+        if (late && late.is_mild_expansion) tags.push('<span class="tag tag-warn">尾盘放量</span>');
+        return `<tr data-code="${x.code}" title="点击查看个股">
+        <td class="stk"><b>${esc(x.name)}</b><span>${x.code}</span></td>
+        <td class="muted">${esc((x.universes || []).join(" / "))}</td>
+        <td class="num ${dirCls(x.change_pct)}">${sgn(x.change_pct, 2)}</td>
+        <td class="num">${fx(x.amount_yi, 1)}</td>
+        <td class="num">${fx(x.volume_ratio)}</td>
+        <td class="num ${dirCls(x.main_net_inflow_1d_yi)}">${yi(x.main_net_inflow_1d_yi)}</td>
+        <td class="num ${dirCls(x.main_net_inflow_5d_yi)}">${yi(x.main_net_inflow_5d_yi)}</td>
+        <td class="num ${dirCls(x.main_inflow_ratio_5d_pct)}">${sgn(x.main_inflow_ratio_5d_pct, 1)}</td>
+        <td class="num">${lateTxt}${late && num(late.late_30m_vol_share_pct) ? ` <span class="muted">${fx(late.late_30m_vol_share_pct, 1)}%</span>` : ""}</td>
+        <td><div class="tags">${tags.join("")}</div></td>
+      </tr>`;
+      })
+      .join("");
+  }
+  const notes = [
+    `共扫描 ${r.heavyweight_total_scanned} 只，显示前 ${rows.length} 只。`,
+    "主力资金为东财大单拆分估算，不是真实账户数据。",
+    "“放量未大涨”：涨跌幅 −3.5% 到 +4.5%、量比 1.05–2.8、5 日主力净流入为正，只是筛选条件，没有回测证据。",
+    `尾盘量比 = 最近一日 14:30 后成交量 / 前几日同时段均值，后面的百分比是尾盘占全天成交量的比例，只计算排名前 15 只；涨停封板时尾盘量会很低。${clean(r.late_volume_disclaimer)}`,
+  ];
+  if (r.data_warnings && r.data_warnings.length) notes.push(r.data_warnings.map(clean).join("；"));
+  $("hw-note").textContent = notes.join(" ");
+}
+
+function renderRadarSpec(s) {
+  $("radar-time").textContent = `更新 ${String(s.generated_at).slice(5, 16)}`;
+  $("spec-warning").textContent = clean(s.risk_warning);
+  if (!s.items.length) {
+    radarLoading("spec-tbody", 8, "暂无数据。");
+  } else {
+    $("spec-tbody").innerHTML = s.items
+      .map(
+        (x) => `<tr data-code="${x.code}" title="点击查看个股">
+        <td class="stk"><b>${esc(x.name)}</b><span>${x.code}</span></td>
+        <td class="muted">${esc(x.board_name)} ±${x.board_limit_pct}%</td>
+        <td class="num ${dirCls(x.change_pct)}">${sgn(x.change_pct, 2)}</td>
+        <td class="num">${fx(x.turnover_pct, 1)}%</td>
+        <td class="num">${x.amount_yi > 0 ? fx(x.amount_yi, 1) : "—"}</td>
+        <td class="num ${dirCls(x.lhb_net_buy_yi)}">${yi(x.lhb_net_buy_yi)}</td>
+        <td class="reason">${esc(clean(x.lhb_reason || ""))}</td>
+        <td><div class="tags">${(x.risk_tags || []).map((t) => `<span class="tag">${esc(t)}</span>`).join("")}</div></td>
+      </tr>`
+      )
+      .join("");
+  }
+  const notes = [clean(s.source_note)];
+  if (s.lhb_latest_date) notes.push(`龙虎榜日期 ${s.lhb_latest_date}。`);
+  notes.push("已排除沪深300与上证50成分股。");
+  if (s.data_warnings && s.data_warnings.length) notes.push(s.data_warnings.map(clean).join("；"));
+  $("spec-note").textContent = notes.join(" ");
+}
+
+function setupRadar() {
+  $("view-tabs").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-view]");
+    if (b) setView(b.dataset.view);
+  });
+  $("radar-tabs").addEventListener("click", (e) => {
+    const t = e.target.closest("[data-rpane]");
+    if (!t) return;
+    radar.pane = t.dataset.rpane;
+    document.querySelectorAll("#radar-tabs .tab").forEach((x) => x.classList.toggle("active", x === t));
+    document.querySelectorAll(".rpane").forEach((p) => p.classList.toggle("active", p.dataset.rpane === radar.pane));
+    if (radar.pane === "spec" && !radar.spec) loadRadarSpec();
+    if (radar.pane === "core" && !radar.core) loadRadarCore();
+  });
+  const segPick = (id, key) =>
+    $(id).addEventListener("click", (e) => {
+      const b = e.target.closest(".seg-btn");
+      if (!b || radar[key] === b.dataset.v) return;
+      radar[key] = b.dataset.v;
+      document.querySelectorAll(`#${id} .seg-btn`).forEach((x) => x.classList.toggle("active", x === b));
+      loadRadarCore();
+    });
+  segPick("hw-universe", "universe");
+  segPick("hw-sort", "sort");
+  $("radar-refresh").addEventListener("click", () => (radar.pane === "spec" ? loadRadarSpec() : loadRadarCore()));
+  $("radar-view").addEventListener("click", (e) => {
+    const row = e.target.closest("tr[data-code]");
+    if (!row) return;
+    selectTicker(row.dataset.code);
+  });
+}
+
 /* ---------------- Bootstrap ---------------- */
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -1197,6 +1406,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   $("query-form").addEventListener("submit", (e) => {
     e.preventDefault();
+    if (state.view === "radar") setView("stock");
     loadAnalysis();
   });
 
@@ -1247,4 +1457,9 @@ document.addEventListener("DOMContentLoaded", () => {
   if (qs.get("d")) $("date-input").value = qs.get("d");
   $("cost-input").value = qs.get("c") || localStorage.getItem(costKey($("ticker-input").value)) || "";
   loadAnalysis();
+  setupRadar();
+  if (qs.get("v") === "radar") {
+    if (qs.get("rp") === "spec") document.querySelector('#radar-tabs [data-rpane="spec"]').click();
+    setView("radar");
+  }
 });

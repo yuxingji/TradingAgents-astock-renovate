@@ -14,6 +14,11 @@
   <header class="topbar">
     <div class="brand"><span class="brand-mark">CYQ</span><span class="brand-sep"></span><span class="brand-sub">筹码终端</span></div>
 
+    <div class="seg" id="view-tabs">
+      <button class="seg-btn active" data-view="stock">个股</button>
+      <button class="seg-btn" data-view="radar">资金雷达</button>
+    </div>
+
     <form id="query-form" class="query" autocomplete="off">
       <div class="search">
         <input id="ticker-input" class="input input-search mono" type="text" placeholder="代码 / 名称" spellcheck="false" />
@@ -213,6 +218,80 @@
         </div>
       </div>
     </aside>
+  </main>
+
+  <!-- Fund-flow radar (live only; no replay) -->
+  <main class="radar hidden" id="radar-view">
+    <div class="radar-bar">
+      <nav class="tabs radar-tabs" id="radar-tabs">
+        <button class="tab active" data-rpane="core">宽基与权重</button>
+        <button class="tab" data-rpane="spec">高波动 · 龙虎榜</button>
+      </nav>
+      <div class="radar-meta">
+        <span class="muted mono" id="radar-time"></span>
+        <button id="radar-refresh" class="btn btn-ghost">刷新</button>
+      </div>
+    </div>
+
+    <div class="rpane active" data-rpane="core">
+      <section class="r-section">
+        <div class="r-head">
+          <div class="r-title">宽基 ETF 份额 <span class="section-note">份额增加 = 净申购</span></div>
+          <span class="muted mono" id="etf-asof"></span>
+        </div>
+        <div class="r-kpis" id="etf-kpis"></div>
+        <table class="table r-table">
+          <thead><tr>
+            <th>ETF</th><th>跟踪</th><th class="num">份额 亿份</th><th class="num">当日变化</th><th class="num">5 日变化</th>
+            <th class="num">估算净申购 当日</th><th class="num">5 日</th><th class="num">规模 亿</th><th class="num">近 6 日份额</th>
+          </tr></thead>
+          <tbody id="etf-tbody"></tbody>
+        </table>
+        <p class="fineprint r-note" id="etf-note"></p>
+      </section>
+
+      <section class="r-section">
+        <div class="r-head">
+          <div class="r-title">权重股主力资金</div>
+          <div class="r-controls">
+            <div class="seg seg-tight" id="hw-universe">
+              <button class="seg-btn active" data-v="csi300">沪深300</button>
+              <button class="seg-btn" data-v="sse50">上证50</button>
+              <button class="seg-btn" data-v="all">全部</button>
+            </div>
+            <div class="seg seg-tight" id="hw-sort">
+              <button class="seg-btn active" data-v="net_inflow_5d">5日净流入</button>
+              <button class="seg-btn" data-v="net_inflow_1d">当日净流入</button>
+              <button class="seg-btn" data-v="inflow_ratio_5d">5日占比</button>
+              <button class="seg-btn" data-v="quiet_accumulation">放量未大涨</button>
+            </div>
+          </div>
+        </div>
+        <table class="table r-table">
+          <thead><tr>
+            <th>股票</th><th>指数</th><th class="num">涨跌</th><th class="num">成交 亿</th><th class="num">量比</th>
+            <th class="num">主力 当日 亿</th><th class="num">主力 5日 亿</th><th class="num">5日占比</th>
+            <th class="num">尾盘30分 量比 <span class="tag tag-warn">未验证</span></th><th>标记</th>
+          </tr></thead>
+          <tbody id="hw-tbody"></tbody>
+        </table>
+        <p class="fineprint r-note" id="hw-note"></p>
+      </section>
+    </div>
+
+    <div class="rpane" data-rpane="spec">
+      <section class="r-section">
+        <div class="r-warn" id="spec-warning"></div>
+        <table class="table r-table">
+          <thead><tr>
+            <th>股票</th><th>板块</th><th class="num">涨跌</th><th class="num">换手</th><th class="num">成交 亿</th>
+            <th class="num">龙虎榜净买 亿</th><th>上榜原因</th><th>风险标记</th>
+          </tr></thead>
+          <tbody id="spec-tbody"></tbody>
+        </table>
+        <p class="fineprint r-note" id="spec-note"></p>
+      </section>
+    </div>
   </main>
 
   <!-- Settings -->
