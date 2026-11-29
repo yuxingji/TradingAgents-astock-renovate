@@ -346,3 +346,177 @@ def test_analyze_does_not_fallback_to_qfq_when_hfq_fails_or_mismatches_date(tmp_
         # Even though qfq would have matched Pattern B, it MUST NOT fall back to qfq!
         assert risk["historical_patterns"] == []
         assert risk["historical_patterns_summary"] == "后复权数据不可用，本次不做形态判定"
+
+
+def test_late_session_volume_ignores_incomplete_intraday_session_without_1500_bar():
+    """Intraday session after 14:00 (e.g. 40 bars ending at 14:25, no 15:00 bar) MUST be ignored
+    so late-session volume ratio does not drop to ~0 during trading hours."""
+    bars = []
+    bars.extend(_make_m5_day("2026-11-25", base_vol=100.0, late_vol=100.0))
+    bars.extend(_make_m5_day("2026-11-26", base_vol=100.0, late_vol=160.0))
+    # Incomplete intraday session on 2026-11-27: 41 bars up to 14:25 AND even 47 bars up to 14:55 (NO 15:00 bar!)
+    for cutoff_hhmm in ("1425", "1455"):
+        partial_day = [b for b in _make_m5_day("2026-11-27", base_vol=100.0, late_vol=0.0) if b["hhmm"] <= cutoff_hhmm]
+        assert len(partial_day) >= 40
+        sig = compute_late_session_volume(bars + partial_day)
+        # Must fall back to 2026-11-26 (the latest COMPLETE session with >=46 bars and hhmm == "1500")
+        assert sig.trade_date == "2026-11-26"
+        assert sig.late_30m_vol_ratio == 1.6
+        assert sig.validated is False
+
+
+def test_sse_empty_cache_ttl_only_24h_for_weekends_or_3plus_days_old(tmp_path: Path):
+    """Empty SSE response for yesterday (weekday, 1 day ago) MUST cache only 30m (1800s),
+    NOT 24h, so early-morning requests never drop a trading day for a full day."""
+    from datetime import date
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from renovate.data.client import AShareDataClient
+
+    cfg = AppConfig(cache_db_path=tmp_path / "cache.sqlite3", journal_db_path=tmp_path / "j.sqlite3")
+    client = AShareDataClient(cfg)
+
+    recorded_ttls: dict[str, int] = {}
+    orig_set = client.cache.set
+
+    def spy_set(key: str, value, ttl_seconds: int):
+        recorded_ttls[key] = ttl_seconds
+        return orig_set(key, value, ttl_seconds=ttl_seconds)
+
+    client.cache.set = spy_set  # type: ignore[method-assign]
+    fake_resp = SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"result": []})
+
+    # Pretend today is Wednesday 2026-11-25
+    with (
+        patch("renovate.data.client.market_today", return_value=date(2026, 11, 25)),
+        patch.object(client._session, "get", return_value=fake_resp),
+    ):
+        client.fetch_sse_etf_shares_by_date("2026-11-24")  # Yesterday (Tue, 1d ago) -> 30m (1800s)
+        client.fetch_sse_etf_shares_by_date("2026-11-23")  # 2d ago (Mon) -> 30m (1800s)
+        client.fetch_sse_etf_shares_by_date("2026-11-21")  # Saturday -> 24h (86400s)
+        client.fetch_sse_etf_shares_by_date("2026-11-20")  # 5d ago (old holiday) -> 24h (86400s)
+
+    assert recorded_ttls["sse_etf_shares:2026-11-24"] == 1800
+    assert recorded_ttls["sse_etf_shares:2026-11-23"] == 1800
+    assert recorded_ttls["sse_etf_shares:2026-11-21"] == 86400
+    assert recorded_ttls["sse_etf_shares:2026-11-20"] == 86400
+
+
+def test_etf_share_change_enforces_trading_day_continuity():
+    """Non-adjacent SZSE snapshots MUST NOT be labeled as 1-day change;
+    SH with fewer than 6 trading days MUST NOT label first-vs-last as 5-day change."""
+    cal = ["2026-11-20", "2026-11-23", "2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27"]
+
+    # 1. SZSE snapshots 3 trading days apart (11-24 -> 11-27) -> share_change_1d_yi MUST be None + note
+    sz_gap = build_etf_flow_item_from_history(
+        code="159919",
+        name="沪深300ETF嘉实",
+        exchange="SZ",
+        index_tracked="沪深300",
+        history_pairs=[("2026-11-24", 210.0), ("2026-11-27", 215.7)],
+        quote={"price": 4.343},
+        trading_calendar=cal,
+    )
+    assert sz_gap.share_change_1d_yi is None
+    assert sz_gap.share_change_5d_yi is None
+    assert sz_gap.data_note is not None and "距上次快照 3 个交易日" in sz_gap.data_note
+
+    # 2. SZSE snapshots on adjacent trading days (11-26 -> 11-27) -> valid 1-day change, 5d still None
+    sz_adj = build_etf_flow_item_from_history(
+        code="159919",
+        name="沪深300ETF嘉实",
+        exchange="SZ",
+        index_tracked="沪深300",
+        history_pairs=[("2026-11-26", 213.32), ("2026-11-27", 215.70)],
+        quote={"price": 4.343},
+        trading_calendar=cal,
+    )
+    assert sz_adj.share_change_1d_yi == 2.38
+    assert sz_adj.share_change_5d_yi is None
+
+    # 3. SH with only 4 trading days (< 6 points) -> 1d is valid, 5d MUST be None (not first-vs-last!)
+    sh_short = build_etf_flow_item_from_history(
+        code="510300",
+        name="沪深300ETF华泰柏瑞",
+        exchange="SH",
+        index_tracked="沪深300",
+        history_pairs=[
+            ("2026-11-24", 556.5),
+            ("2026-11-25", 559.0),
+            ("2026-11-26", 561.03),
+            ("2026-11-27", 576.37),
+        ],
+        quote={"price": 4.162},
+        trading_calendar=cal,
+    )
+    assert sh_short.share_change_1d_yi == 15.34
+    assert sh_short.share_change_5d_yi is None
+
+
+def test_speculative_radar_excludes_bonds_and_etfs_and_tags_st_stocks():
+    """Speculative radar MUST drop convertible bonds (11/12), ETFs, LOFs, and tag ST stocks with actual ±5%/±20% limits."""
+    from renovate.analytics.radar import is_a_share_stock_code
+
+    assert is_a_share_stock_code("123255") is False  # 鼎龙转债
+    assert is_a_share_stock_code("113050") is False  # 沪市可转债
+    assert is_a_share_stock_code("510300") is False  # ETF
+    assert is_a_share_stock_code("159919") is False  # SZ ETF
+    assert is_a_share_stock_code("161005") is False  # LOF
+    assert is_a_share_stock_code("002242") is True
+    assert is_a_share_stock_code("300666") is True
+    assert is_a_share_stock_code("920001") is True
+
+    class _MixedSpecStub(_RadarStubClient):
+        def fetch_latest_dragon_tiger(self, limit: int = 80):
+            return "2026-11-27", [
+                {
+                    "code": "123255", "name": "鼎龙转债", "trade_date": "2026-11-27",
+                    "close": 168.0, "change_pct": 20.0, "turnover_pct": 180.0,
+                    "lhb_net_buy_yi": 3.2, "reason": "可转债异动",
+                },
+                {
+                    "code": "510300", "name": "沪深300ETF", "trade_date": "2026-11-27",
+                    "close": 4.16, "change_pct": 5.1, "turnover_pct": 5.4,
+                    "lhb_net_buy_yi": 5.0, "reason": "ETF异动",
+                },
+                {
+                    "code": "000888", "name": "*ST示例", "trade_date": "2026-11-27",
+                    "close": 5.20, "change_pct": 5.05, "turnover_pct": 14.0,
+                    "lhb_net_buy_yi": 0.45, "reason": "日涨幅偏离值达7%",
+                },
+                {
+                    "code": "300888", "name": "ST创业示例", "trade_date": "2026-11-27",
+                    "close": 12.0, "change_pct": 19.95, "turnover_pct": 18.0,
+                    "lhb_net_buy_yi": 0.80, "reason": "日涨幅达15%",
+                },
+            ]
+
+        def fetch_high_turnover_movers(self, limit: int = 60):
+            return [
+                {
+                    "code": "161005", "name": "富国天惠LOF", "price": 2.5, "change_pct": 9.9,
+                    "amount_yi": 5.0, "turnover_pct": 25.0, "volume_ratio": 3.0,
+                    "float_mcap_yi": 20.0, "main_net_inflow_1d_yi": 0.5, "main_net_inflow_5d_yi": 1.0,
+                }
+            ]
+
+    resp = build_speculative_radar(_MixedSpecStub(), limit=10, exclude_heavyweights=True)  # type: ignore[arg-type]
+    codes = [it.code for it in resp.items]
+    assert "123255" not in codes
+    assert "510300" not in codes
+    assert "161005" not in codes
+    assert set(codes) == {"000888", "300888"}
+
+    by_code = {it.code: it for it in resp.items}
+    # Main board *ST -> ±5% limit, "ST" tag, and 5.05% triggers "大幅涨跌停波动"
+    st_main = by_code["000888"]
+    assert st_main.board_limit_pct == 5
+    assert "ST" in st_main.risk_tags
+    assert "大幅涨跌停波动" in st_main.risk_tags
+
+    # ChiNext ST -> ±20% limit + "ST" tag
+    st_chinext = by_code["300888"]
+    assert st_chinext.board_limit_pct == 20
+    assert "ST" in st_chinext.risk_tags
+

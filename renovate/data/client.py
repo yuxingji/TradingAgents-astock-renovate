@@ -800,13 +800,21 @@ class AShareDataClient:
                 dt = str(row.get("STAT_DATE") or stat_date)[:10]
                 if code and vol_wan > 0:
                     out[code] = (dt, round(vol_wan / 10000.0, 4))
-            today_str = market_today().strftime("%Y-%m-%d")
+            today_dt = market_today()
+            today_str = today_dt.strftime("%Y-%m-%d")
             if out:
                 ttl = 3600 * 24 * 7 if stat_date < today_str else 1800
                 self.cache.set(cache_key, {k: [v[0], v[1]] for k, v in out.items()}, ttl_seconds=ttl)
-            elif stat_date < today_str:
-                # Non-trading day in the past: cache empty result for 24h
-                self.cache.set(cache_key, {}, ttl_seconds=3600 * 24)
+            else:
+                # Only treat weekends or dates >= 3 calendar days old as confirmed non-trading days (24h).
+                # Recent weekdays (today / yesterday / 2 days ago) may simply not be published yet -> 30m TTL.
+                try:
+                    req_dt = datetime.strptime(stat_date[:10], "%Y-%m-%d").date()
+                except ValueError:
+                    req_dt = today_dt
+                days_ago = (today_dt - req_dt).days
+                empty_ttl = 3600 * 24 if (req_dt.weekday() >= 5 or days_ago >= 3) else 1800
+                self.cache.set(cache_key, {}, ttl_seconds=empty_ttl)
             return out
         except Exception as exc:
             logger.warning("SSE ETF shares fetch failed for %s: %s", stat_date, exc)

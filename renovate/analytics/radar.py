@@ -50,16 +50,39 @@ BROAD_ETFS: tuple[tuple[str, str, Literal["SH", "SZ"], str], ...] = (
 _BOARD_CSI300 = "b:BK0500"
 _BOARD_SSE50 = "b:BK0611"
 
+# Strictly A-share equity stock prefixes (excludes convertible bonds 11/12, ETFs/LOFs 15/16/18/50/51/52/56/58, B-shares)
+_EQUITY_STOCK_PREFIXES: tuple[str, ...] = (
+    "600", "601", "603", "605",  # SH Main Board
+    "688", "689",                # SH STAR Market
+    "000", "001", "002", "003",  # SZ Main Board
+    "300", "301",                # SZ ChiNext
+    "920", "83", "87", "88", "43",  # Beijing Stock Exchange
+)
 
-def _board_label_and_limit(code: str) -> tuple[str, int]:
+
+def is_a_share_stock_code(code: str) -> bool:
+    """True ONLY for A-share equity stocks; excludes convertible bonds (11/12), ETFs, LOFs, REITs, B-shares."""
     c = str(code or "").strip()
+    return c.isdigit() and len(c) == 6 and c.startswith(_EQUITY_STOCK_PREFIXES)
+
+
+def is_st_stock(name: str) -> bool:
+    """True when stock short name indicates ST / *ST / delisting-risk status."""
+    n = str(name or "").upper().replace(" ", "")
+    return n.startswith(("ST", "*ST", "S*ST", "SST", "退市")) or n.endswith("退")
+
+
+def _board_label_and_limit(code: str, name: str = "") -> tuple[str, int]:
+    """Return (board_name, actual daily price-limit % int) accounting for ST rules."""
+    c = str(code or "").strip()
+    st = is_st_stock(name)
     if c.startswith(("688", "689")):
         return "科创板", 20
     if c.startswith(("300", "301")):
         return "创业板", 20
-    if c.startswith(("8", "4", "92")):
+    if c.startswith(("920", "83", "87", "88", "43", "8", "4")):
         return "北交所", 30
-    return "主板", 10
+    return "主板", (5 if st else 10)
 
 
 # ---------------------------------------------------------------------------
@@ -82,11 +105,13 @@ def compute_late_session_volume(bars: list[dict[str, Any]]) -> LateSessionVolume
         if d and len(hhmm) == 4:
             by_day[d].append(b)
 
-    # Keep only reasonably complete trading sessions (>= 36 of 48 five-minute bars)
+    # Keep ONLY complete trading sessions: MUST have >= 46 bars AND include the 15:00 closing bar,
+    # so intraday sessions after 14:00 (before closing auction) never report bogus near-zero late volume.
     full_days: list[tuple[str, float, float, float | None]] = []
     for d in sorted(by_day.keys()):
         day_bars = sorted(by_day[d], key=lambda x: str(x["hhmm"]))
-        if len(day_bars) < 36:
+        has_close_bar = any(str(x["hhmm"]) == "1500" for x in day_bars)
+        if len(day_bars) < 46 or not has_close_bar:
             continue
         total_vol = sum(max(0.0, float(x.get("volume") or 0.0)) for x in day_bars)
         late_bars = [x for x in day_bars if str(x["hhmm"]) > "1430"]
@@ -130,6 +155,49 @@ def compute_late_session_volume(bars: list[dict[str, Any]]) -> LateSessionVolume
     )
 
 
+def _trading_day_gap(
+    prev_date: str,
+    curr_date: str,
+    trading_calendar: list[str] | None,
+) -> int | None:
+    """Return number of trading days separating `prev_date` and `curr_date` (1 = adjacent trading days)."""
+    if not prev_date or not curr_date or prev_date >= curr_date:
+        return None
+    if trading_calendar:
+        cal = sorted(set(trading_calendar))
+        idx_map = {d: i for i, d in enumerate(cal)}
+        if prev_date in idx_map and curr_date in idx_map:
+            return idx_map[curr_date] - idx_map[prev_date]
+        # If prev_date predates our SSE trading calendar window, count weekdays after prev_date
+        # (guaranteed >= exact gap into calendar) so we never mislabel multi-day jumps as 1 day.
+        if curr_date in idx_map and prev_date < cal[0]:
+            try:
+                d0 = datetime.strptime(prev_date[:10], "%Y-%m-%d").date()
+                d1 = datetime.strptime(curr_date[:10], "%Y-%m-%d").date()
+                # Count Mon-Fri days in (d0, d1]
+                wkdays = sum(
+                    1
+                    for k in range(1, (d1 - d0).days + 1)
+                    if (d0 + timedelta(days=k)).weekday() < 5
+                )
+                return max(wkdays, idx_map[curr_date] + 1)
+            except ValueError:
+                return idx_map[curr_date] + 1
+        return None
+
+    # Without an exchange trading calendar, estimate via weekday count (Mon-Fri)
+    try:
+        d0 = datetime.strptime(prev_date[:10], "%Y-%m-%d").date()
+        d1 = datetime.strptime(curr_date[:10], "%Y-%m-%d").date()
+        return sum(
+            1
+            for k in range(1, (d1 - d0).days + 1)
+            if (d0 + timedelta(days=k)).weekday() < 5
+        )
+    except ValueError:
+        return None
+
+
 def build_etf_flow_item_from_history(
     code: str,
     name: str,
@@ -139,29 +207,54 @@ def build_etf_flow_item_from_history(
     quote: dict[str, Any] | None = None,
     data_source: str = "",
     data_note: str | None = None,
+    trading_calendar: list[str] | None = None,
 ) -> BroadEtfFlowItem:
-    """Pure builder turning sorted `(date, shares_yi)` history + quote into `BroadEtfFlowItem`."""
+    """Pure builder turning sorted `(date, shares_yi)` history + quote into `BroadEtfFlowItem`.
+
+    Strictly validates trading-day adjacency using `trading_calendar` (derived from SSE dates):
+    - `share_change_1d_yi` is computed ONLY when the last two points are adjacent trading days (gap == 1).
+      Otherwise returns `None` and appends "距上次快照 N 个交易日" to `data_note`.
+    - `share_change_5d_yi` requires an actual 5-trading-day span (never falls back to first-vs-last
+      when fewer than 6 trading days of history exist).
+    """
     q = quote or {}
     price = q.get("price")
     pts = [EtfShareHistoryPoint(date=d, shares_yi=round(float(v), 4)) for d, v in sorted(history_pairs)]
+    pts_by_date = {p.date: p.shares_yi for p in pts}
 
     stat_date = pts[-1].date if pts else None
     shares_yi = round(pts[-1].shares_yi, 2) if pts else None
     aum_yi = round(shares_yi * float(price), 1) if (shares_yi is not None and price) else None
 
+    notes: list[str] = [data_note] if data_note else []
     chg_1d: float | None = None
     chg_5d: float | None = None
+
     if len(pts) >= 2:
-        chg_1d = round(pts[-1].shares_yi - pts[-2].shares_yi, 2)
-    if len(pts) >= 6:
-        # 5-trading-day cumulative change: T minus T-5
-        chg_5d = round(pts[-1].shares_yi - pts[-6].shares_yi, 2)
-    elif len(pts) >= 2 and exchange == "SH":
-        # Fallback if fewer than 6 dates available
-        chg_5d = round(pts[-1].shares_yi - pts[0].shares_yi, 2)
+        gap_1d = _trading_day_gap(pts[-2].date, pts[-1].date, trading_calendar)
+        if gap_1d == 1:
+            chg_1d = round(pts[-1].shares_yi - pts[-2].shares_yi, 2)
+        elif gap_1d is not None and gap_1d > 1:
+            chg_1d = None
+            notes.append(f"距上次快照 {gap_1d} 个交易日，非相邻交易日不计入1日变化")
+
+    # 5-trading-day cumulative change: strictly require exact T minus T-5 (6 trading-day points)
+    if trading_calendar and stat_date:
+        cal = sorted(set(trading_calendar))
+        if stat_date in cal:
+            idx_now = cal.index(stat_date)
+            if idx_now >= 5:
+                t5_date = cal[idx_now - 5]
+                if t5_date in pts_by_date:
+                    chg_5d = round(pts[-1].shares_yi - pts_by_date[t5_date], 2)
+    elif len(pts) >= 6:
+        # Standalone fallback when no external calendar was supplied
+        if _trading_day_gap(pts[-6].date, pts[-1].date, None) == 5:
+            chg_5d = round(pts[-1].shares_yi - pts[-6].shares_yi, 2)
 
     est_1d = round(chg_1d * float(price), 2) if (chg_1d is not None and price) else None
     est_5d = round(chg_5d * float(price), 2) if (chg_5d is not None and price) else None
+    merged_note = "；".join(n for n in notes if n) or None
 
     return BroadEtfFlowItem(
         code=code,
@@ -181,7 +274,7 @@ def build_etf_flow_item_from_history(
         main_net_inflow_1d_yi=q.get("main_net_inflow_1d_yi"),
         history=pts[-6:],
         data_source=data_source,
-        data_note=data_note,
+        data_note=merged_note,
     )
 
 
@@ -228,7 +321,8 @@ def rank_heavyweight_flows(
 
     items: list[HeavyweightFlowItem] = []
     for code, r in merged.items():
-        b_name, b_lim = _board_label_and_limit(code)
+        name_str = str(r.get("name") or code)
+        b_name, b_lim = _board_label_and_limit(code, name_str)
         univs: list[str] = []
         if code in csi300_codes:
             univs.append("沪深300")
@@ -292,13 +386,13 @@ def _fetch_recent_sse_trading_days(
     client: AShareDataClient,
     needed_days: int = 6,
     max_calendar_lookback: int = 16,
-) -> dict[str, list[tuple[str, float]]]:
-    """Fetch recent `needed_days` trading days of official SSE ETF share snapshots."""
+) -> tuple[dict[str, list[tuple[str, float]]], list[str]]:
+    """Fetch recent `needed_days` trading days of official SSE ETF share snapshots + trading calendar."""
     today = market_today()
     sh_codes = {c for c, _, ex, _ in BROAD_ETFS if ex == "SH"}
     history_by_code: dict[str, list[tuple[str, float]]] = {c: [] for c in sh_codes}
+    trading_dates: list[str] = []
 
-    found_dates = 0
     for offset in range(max_calendar_lookback):
         dt = today - timedelta(days=offset)
         if dt.weekday() >= 5:  # Skip Saturday/Sunday
@@ -307,17 +401,21 @@ def _fetch_recent_sse_trading_days(
         day_map = client.fetch_sse_etf_shares_by_date(dt_str)
         if not day_map:
             continue
-        found_dates += 1
+        # Record official SSE trading date (from payload STAT_DATE if present)
+        sample_dt = next(iter(day_map.values()))[0]
+        if sample_dt not in trading_dates:
+            trading_dates.append(sample_dt)
         for code in sh_codes:
             if code in day_map:
                 actual_dt, shares_yi = day_map[code]
                 history_by_code[code].append((actual_dt, shares_yi))
-        if found_dates >= needed_days:
+        if len(trading_dates) >= needed_days:
             break
 
+    trading_dates.sort()
     for code in history_by_code:
         history_by_code[code].sort(key=lambda x: x[0])
-    return history_by_code
+    return history_by_code, trading_dates
 
 
 def build_broad_etf_summary(client: AShareDataClient, warnings: list[str]) -> EtfFlowSummary:
@@ -327,7 +425,7 @@ def build_broad_etf_summary(client: AShareDataClient, warnings: list[str]) -> Et
     if not quotes:
         warnings.append("宽基 ETF 实时行情/成交额暂时不可用，估算申赎金额将留空")
 
-    sh_hist = _fetch_recent_sse_trading_days(client, needed_days=6)
+    sh_hist, trading_calendar = _fetch_recent_sse_trading_days(client, needed_days=6)
     items: list[BroadEtfFlowItem] = []
 
     for code, default_name, exchange, idx_name in BROAD_ETFS:
@@ -345,6 +443,7 @@ def build_broad_etf_summary(client: AShareDataClient, warnings: list[str]) -> Et
                     quote=q,
                     data_source="上交所官方每日ETF份额(TOT_VOL/万份)",
                     data_note=note,
+                    trading_calendar=trading_calendar,
                 )
             )
         else:
@@ -364,6 +463,7 @@ def build_broad_etf_summary(client: AShareDataClient, warnings: list[str]) -> Et
                     quote=q,
                     data_source="深交所官方ETF列表(CATALOGID=1945/万份)",
                     data_note=note,
+                    trading_calendar=trading_calendar,
                 )
             )
 
@@ -458,16 +558,17 @@ def build_speculative_radar(
     if not movers:
         warnings.append("高换手异动列表暂时不可用")
 
-    mover_by_code = {r["code"]: r for r in movers}
-    lhb_by_code = {r["code"]: r for r in lhb_rows}
+    mover_by_code = {r["code"]: r for r in movers if is_a_share_stock_code(r.get("code", ""))}
+    lhb_by_code = {r["code"]: r for r in lhb_rows if is_a_share_stock_code(r.get("code", ""))}
 
     candidate_codes: list[str] = []
     for r in lhb_rows:
-        if r["code"] not in heavy_codes:
-            candidate_codes.append(r["code"])
+        c = r.get("code", "")
+        if is_a_share_stock_code(c) and c not in heavy_codes:
+            candidate_codes.append(c)
     for r in movers:
-        c = r["code"]
-        if c in heavy_codes or c in lhb_by_code:
+        c = r.get("code", "")
+        if not is_a_share_stock_code(c) or c in heavy_codes or c in lhb_by_code:
             continue
         if float(r.get("turnover_pct") or 0.0) >= 12.0 and abs(float(r.get("change_pct") or 0.0)) >= 6.0:
             candidate_codes.append(c)
@@ -484,15 +585,17 @@ def build_speculative_radar(
     for code in ordered_codes:
         lhb = lhb_by_code.get(code)
         mv = mover_by_code.get(code)
-        b_name, b_lim = _board_label_and_limit(code)
+        name = str((mv or lhb or {}).get("name") or code)
+        b_name, b_lim = _board_label_and_limit(code, name)
 
-        name = (mv or lhb or {}).get("name") or code
         price = float((mv or {}).get("price") or (lhb or {}).get("close") or 0.0)
         chg = float((mv or {}).get("change_pct") if mv is not None else (lhb or {}).get("change_pct") or 0.0)
         turn = float((mv or {}).get("turnover_pct") if mv is not None else (lhb or {}).get("turnover_pct") or 0.0)
         amt_yi = float((mv or {}).get("amount_yi") or 0.0)
 
         risk_tags: list[str] = []
+        if is_st_stock(name):
+            risk_tags.append("ST")
         if lhb is not None:
             risk_tags.append("龙虎榜")
         if turn >= 20.0:
@@ -501,7 +604,7 @@ def build_speculative_radar(
             risk_tags.append("高换手")
         if b_lim >= 20:
             risk_tags.append(f"±{b_lim}%高弹性")
-        if abs(chg) >= 9.5:
+        if abs(chg) >= (b_lim - 0.5):
             risk_tags.append("大幅涨跌停波动")
 
         items.append(
