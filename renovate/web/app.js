@@ -5,10 +5,9 @@
    No verdict lights, no exhortations. A weak market lowers the position cap;
    only an acute crash day (>=2 indices -2% or <20% advancers) escalates.
 
-   NOTE for backend phase 2: reward/risk and position-cap rules below are
-   computed client-side from existing API fields so the UI can ship first.
-   They should move into the backend (warning_engine) once the statistics
-   engine lands, with this file only rendering them.
+   Reward/risk, position cap and acute-day rules come from the backend
+   (risk.risk_reward / risk.position_sizing / market_weather.is_acute_crash_day).
+   The client-side versions below are only a fallback for older responses.
    ========================================================================== */
 
 const state = {
@@ -128,6 +127,11 @@ const clearError = () => $("error-bar").classList.add("hidden");
 /* ---------------- Derived decision numbers ---------------- */
 
 function marketContext(w) {
+  if (typeof w.is_acute_crash_day === "boolean") {
+    const base = REGIME[w.regime] || REGIME.caution;
+    const cap = num(w.regime_position_cap_pct) && !w.is_acute_crash_day ? w.regime_position_cap_pct : base.cap;
+    return { acute: w.is_acute_crash_day, reasons: (w.acute_crash_reasons || []).map(clean), regime: { ...base, cap } };
+  }
   const sharpDrops = (w.indices || []).filter((i) => i.change_pct <= -2.0).length;
   const lowBreadth = num(w.advance_ratio_pct) && w.advance_ratio_pct < 20;
   const acute = sharpDrops >= 2 || lowBreadth;
@@ -140,8 +144,9 @@ function marketContext(w) {
 
 function computeLevels(data) {
   const price = data.quote.price;
-  const stop = data.risk.invalidation_price;
   const mid = data.cyq.mid;
+  const rp = data.risk.risk_reward;
+  const stop = rp && num(rp.stop_price) ? rp.stop_price : data.risk.invalidation_price;
 
   let targets = (mid.peak_zones || [])
     .filter((z) => z.kind === "resistance" && z.price > price * 1.005)
@@ -153,6 +158,24 @@ function computeLevels(data) {
     .filter((z) => z.price < price * 0.995)
     .sort((a, b) => b.price - a.price);
 
+  if (rp) {
+    // Backend is the source of truth for levels and R:R.
+    const tgt = [rp.target_1, rp.target_2].filter(num).map((p) => ({ price: p }));
+    if (tgt.length || rp.target_source === "none") targets = tgt;
+    return {
+      price, stop, targets, supports,
+      up: num(rp.upside_pct) ? rp.upside_pct / 100 : null,
+      down: num(rp.downside_pct) ? rp.downside_pct / 100 : null,
+      rr: num(rp.risk_reward_ratio) ? rp.risk_reward_ratio : null,
+      atr: num(rp.atr14_pct) ? rp.atr14_pct / 100 : null,
+      atrMult: rp.stop_in_atr_multiple,
+      floorEnforced: !!rp.stop_floor_enforced,
+      stopInsideAtr: false,
+      rrAtAtr: null,
+      avgCost: mid.latest.avg_cost,
+    };
+  }
+
   const t1 = targets[0] ? targets[0].price : null;
   const up = num(t1) ? t1 / price - 1 : null;
   const down = num(stop) && stop < price ? 1 - stop / price : null;
@@ -163,7 +186,8 @@ function computeLevels(data) {
   const atr = atrPct(data.kline, 14);
   const stopInsideAtr = num(down) && num(atr) && down < atr;
   const rrAtAtr = num(up) && num(atr) && atr > 0 ? up / Math.max(down || 0, atr) : null;
-  return { price, stop, targets, supports, up, down, rr, atr, stopInsideAtr, rrAtAtr, avgCost: mid.latest.avg_cost };
+  const atrMult = num(down) && num(atr) && atr > 0 ? down / atr : null;
+  return { price, stop, targets, supports, up, down, rr, atr, atrMult, stopInsideAtr, rrAtAtr, avgCost: mid.latest.avg_cost };
 }
 
 function atrPct(kline, n) {
@@ -289,8 +313,9 @@ function renderSide(data) {
   $("rr-down-to").textContent = num(lv.stop) ? `止损 ${fx(lv.stop)}` : "";
   const note = [];
   if (num(lv.atr)) {
-    note.push(`ATR14 <b>${(lv.atr * 100).toFixed(1)}%</b>${num(lv.down) ? `，止损距离 = <b>${(lv.down / lv.atr).toFixed(2)}</b> 倍 ATR` : ""}`);
+    note.push(`ATR14 <b>${(lv.atr * 100).toFixed(1)}%</b>${num(lv.atrMult) ? `，止损距离 = <b>${fx(lv.atrMult)}</b> 倍 ATR` : ""}`);
   }
+  if (lv.floorEnforced) note.push("结构止损在一日波动之内，已下移到 1 倍 ATR。");
   if (lv.stopInsideAtr) {
     note.push(`<span class="warn">止损在一日正常波动之内，容易被噪音触发。</span>按 1 倍 ATR 止损时 R:R 为 <b>${fx(lv.rrAtAtr)}</b>`);
     rrEl.style.color = "var(--warn)";
@@ -304,10 +329,14 @@ function renderSide(data) {
   renderLadder(lv, pos);
 
   // Position cap
+  const why = [];
+  const ps = risk.position_sizing;
+  if (ps) {
+    renderBackendCap(ps, data.market_weather, why);
+  } else {
   const ctx = marketContext(data.market_weather);
   const pc = positionCap(ctx, lv);
   $("cap-value").textContent = `${pc.cap.toFixed(0)}%`;
-  const why = [];
   if (ctx.acute) {
     why.push(`急跌日 → <b>0%</b>`);
   } else {
@@ -320,9 +349,71 @@ function renderSide(data) {
   }
   const [, limitPct] = boardOf(data.code);
   if (limitPct >= 20) why.push(`±${limitPct}% 板块，跳空可能穿越止损`);
+  }
   $("cap-why").innerHTML = why.join("<br/>");
 
+  renderPatterns(risk);
   renderChipKpis(data);
+}
+
+function renderBackendCap(ps, w, why) {
+  const cap = ps.max_position_pct;
+  $("cap-value").textContent = `${fx(cap, Number.isInteger(cap) ? 0 : 1)}%`;
+  if (ps.is_acute_crash_day || ps.binding_constraint === "acute_crash") {
+    why.push("急跌日 → <b>0%</b>");
+  } else {
+    const bind = (k) => (ps.binding_constraint === k ? "bind" : "");
+    const regimeName = (REGIME[w.regime] || REGIME.caution).name;
+    why.push(`<span class="${bind("market_regime")}">大盘${regimeName} → <b>${fx(ps.market_regime_cap_pct, 0)}%</b></span>`);
+    if (num(ps.risk_budget_cap_pct)) {
+      why.push(
+        `<span class="${bind("risk_budget")}">风险距离 <b>${fx(ps.effective_risk_dist_pct)}%</b>，单笔亏损 ≤${fx(ps.risk_per_trade_pct, 0)}% → <b>${fx(ps.risk_budget_cap_pct, 1)}%</b></span>`
+      );
+    }
+    why.push("取较小值");
+  }
+  if (ps.board_limit_pct >= 20) {
+    const stress = num(ps.stress_loss_at_cap_pct) && cap > 0 ? `；满上限时极端亏损约 <b>${fx(ps.stress_loss_at_cap_pct)}%</b> 总资金` : "";
+    why.push(`±${ps.board_limit_pct}% 板块，回测最差止损滑点 <b>${fx(ps.empirical_worst_slippage_pct, 1)}%</b>${stress}`);
+  }
+}
+
+function renderPatterns(risk) {
+  const box = $("patterns");
+  const list = risk.historical_patterns;
+  if (!Array.isArray(list)) {
+    box.innerHTML = `<div class="fineprint">后端未返回统计结果。</div>`;
+    return;
+  }
+  if (!list.length) {
+    box.innerHTML = `<div class="fineprint">${esc(clean(risk.historical_patterns_summary || "当前未命中已回测形态。"))}</div>`;
+    return;
+  }
+  const pp = (v) => (num(v) ? `${v > 0 ? "+" : ""}${v.toFixed(2)}` : "—");
+  const pct = (v) => (num(v) ? `${v.toFixed(1)}%` : "—");
+  const ci = (r) => (Array.isArray(r) && r.length === 2 ? `${r[0].toFixed(1)}–${r[1].toFixed(1)}` : "—");
+  box.innerHTML = list
+    .map(
+      (p) => `<div class="pat">
+      <div class="pat-head">
+        <span class="pat-name">${esc(clean(p.pattern_label))}</span>
+        <span class="tag ${p.oos_confirmed ? "tag-pos" : ""}">${esc(p.status_label)}</span>
+      </div>
+      <table class="pat-table">
+        <thead><tr><th></th><th>样本外 25–26</th><th>样本内 21–24</th></tr></thead>
+        <tbody>
+          <tr><td>笔数 / 信号日</td><td>${p.oos_n} / ${p.oos_distinct_signal_dates}</td><td>${p.is_n}</td></tr>
+          <tr><td>${p.horizon_days}日胜率</td><td>${pct(p.oos_win_rate_pct)}</td><td>${pct(p.is_win_rate_pct)}</td></tr>
+          <tr><td>95% 区间</td><td>${ci(p.oos_win_rate_ci95_range)}</td><td>${ci(p.is_win_rate_ci95_range)}</td></tr>
+          <tr><td>随机基准胜率</td><td>${pct(p.oos_baseline_win_rate_pct)}</td><td></td></tr>
+          <tr><td>均值 − 基准</td><td>${pp(p.oos_mean_diff_pp)}</td><td>${pp(p.is_mean_diff_pp)}</td></tr>
+          <tr><td>中位 − 基准</td><td>${pp(p.oos_median_diff_pp)}</td><td>${pp(p.is_median_diff_pp)}</td></tr>
+        </tbody>
+      </table>
+      <div class="fineprint">${p.oos_top3_months_share_pct >= 30 ? `样本外信号 ${p.oos_top3_months_share_pct.toFixed(0)}% 集中在 3 个月内。` : ""}沪深300当前成分股，后复权，含幸存者偏差；区间按月分块自举。</div>
+    </div>`
+    )
+    .join("");
 }
 
 function renderLadder(lv, pos) {
