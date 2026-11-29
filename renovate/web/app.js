@@ -367,14 +367,14 @@ function renderBackendCap(ps, w, why) {
     why.push(`<span class="${bind("market_regime")}">大盘${regimeName} → <b>${fx(ps.market_regime_cap_pct, 0)}%</b></span>`);
     if (num(ps.risk_budget_cap_pct)) {
       why.push(
-        `<span class="${bind("risk_budget")}">风险距离 <b>${fx(ps.effective_risk_dist_pct)}%</b>，单笔亏损 ≤${fx(ps.risk_per_trade_pct, 0)}% → <b>${fx(ps.risk_budget_cap_pct, 1)}%</b></span>`
+        `<span class="${bind("risk_budget")}">风险距离 <b>${fx(ps.effective_risk_dist_pct)}%</b>${num(ps.empirical_p95_slippage_pct) ? `（含滑点 P95 ${fx(ps.empirical_p95_slippage_pct)}%）` : ""}，单笔亏损 ≤${fx(ps.risk_per_trade_pct, 0)}% → <b>${fx(ps.risk_budget_cap_pct, 1)}%</b></span>`
       );
     }
     why.push("取较小值");
   }
   if (ps.board_limit_pct >= 20) {
     const stress = num(ps.stress_loss_at_cap_pct) && cap > 0 ? `；满上限时极端亏损约 <b>${fx(ps.stress_loss_at_cap_pct)}%</b> 总资金` : "";
-    why.push(`±${ps.board_limit_pct}% 板块，回测最差止损滑点 <b>${fx(ps.empirical_worst_slippage_pct, 1)}%</b>${stress}`);
+    why.push(`±${ps.board_limit_pct}% 板块，回测止损滑点最差 <b>${fx(ps.empirical_worst_slippage_pct, 1)}%</b>${stress}`);
   }
 }
 
