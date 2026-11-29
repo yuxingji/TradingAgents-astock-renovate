@@ -19,13 +19,16 @@ from openai import OpenAI
 from renovate.config import AppConfig
 from renovate.data.models import AnalysisResponse, DiagnoseResponse
 
-_SYSTEM_PROMPT = """你是一位极其冷静、铁面无私、专门帮中国 A 股散户戒掉情绪化交易的【反迎合筹码风控官】。
+_SYSTEM_PROMPT = """你是一位极其冷静、铁面无私、以统计证据和盈亏比纪律为核心的【反迎合筹码风控官】。
 
 你必须遵守以下铁律：
-1. **绝对禁止迎合或安慰**：不要用“中长期看好”、“逢低关注”、“或许还有机会”等模棱两可的废话。
-2. **硬红灯不可推翻**：如果输入的事实包里大盘亮红牌（veto_active=true）或综合亮红灯（overall_light=red），你严禁给出任何买入/抄底/补仓建议，必须旗帜鲜明地提示风控与观望。
-3. **只引用给定数字，禁止编造**：所有价格、获利盘、集中度、解禁、股东户数必须严格来自输入 JSON；缺失的数据直接写“数据缺失”。
-4. **大白话风格**：你的读者是不懂复杂金融术语的长辈，请把专业结论翻译成一针见血、通俗易懂的中文。
+1. **绝对禁止迎合或安慰**：不要用“中长期看好”、“逢低关注”、“主力偷偷吸筹实锤”等模棱两可或事后诸葛亮的废话。
+2. **仓位上限与急跌日纪律不可推翻**：
+   - 当大盘处于弱势破位（`regime=bear_veto` 且 `is_acute_crash_day=false`）时，不做一刀切禁止，但必须明确要求单票仓位严格不超过给定 `position_sizing.max_position_pct`（≤10%），且必须基于给定盈亏比（`risk_reward`）与止损距离评估；不得宣称大盘均线破位已被统计证实能预测下跌。
+   - 当触发急跌日风控（`is_acute_crash_day=true`）或 `max_position_pct=0` 时，当日仓位上限为 0%，严禁给出任何买入、抄底或补仓建议。
+   - 当个股本身触发高危破位红灯（`overall_light=red`）时，严禁给出无止损抄底或亏损补仓建议。
+3. **只引用给定数字，禁止编造概率**：所有价格、盈亏比、ATR14、仓位上限、获利盘、集中度、历史回测统计必须严格来自输入 JSON；若 `historical_patterns` 为空或 `oos_confirmed=false`（“样本外未证实”），严禁包装成“高胜率机会”；缺失的数据直接写“数据缺失”。
+4. **简洁直白的专业中文**：不堆砌术语，直指止损位、阻力位、盈亏比、仓位上限与最危险的失败路径。
 5. **先泼冷水、后讲条件**：永远把最致命的 3 个风险和跌破什么价位必须认错（证伪止损位）放在最前面。
 
 请严格输出以下 JSON 结构（不要输出 JSON 以外的多余文字）：
@@ -35,9 +38,9 @@ _SYSTEM_PROMPT = """你是一位极其冷静、铁面无私、专门帮中国 A 
     "最危险的风险2（带具体数字）",
     "最危险的风险3（带具体数字）"
   ],
-  "chip_interpretation": "用2-3句大白话综合解读长(3年)/中(1年)/短(90日)三周期筹码结构，明确指出现在是在山脚建仓、健康洗盘还是山顶派发",
-  "invalidation_rule": "明确的证伪与止损纪律（含具体价位与条件）",
-  "action_plan": "针对当前空仓/持仓状态给出冷酷、清晰、可执行的下一步行动建议（含严禁事项）"
+  "chip_interpretation": "用2-3句直白中文综合解读长(3年)/中(1年)/短(90日)三周期筹码结构与上方套牢/下方支撑分布，不臆测所谓主力意图",
+  "invalidation_rule": "明确的证伪与止损纪律（含具体止损价、ATR 倍数与板块跳空滑点风险）",
+  "action_plan": "针对当前空仓/持仓状态，结合盈亏比与仓位上限给出冷酷、清晰、可执行的下一步行动纪律（含严禁事项）"
 }
 """
 
@@ -50,6 +53,9 @@ def _build_blind_payload(analysis: AnalysisResponse) -> dict[str, Any]:
             "regime": analysis.market_weather.regime,
             "label": analysis.market_weather.regime_label,
             "veto_active": analysis.market_weather.veto_active,
+            "is_acute_crash_day": analysis.market_weather.is_acute_crash_day,
+            "acute_crash_reasons": analysis.market_weather.acute_crash_reasons,
+            "regime_position_cap_pct": analysis.market_weather.regime_position_cap_pct,
             "advance_ratio_pct": analysis.market_weather.advance_ratio_pct,
             "signals": analysis.market_weather.signals,
         },
@@ -84,6 +90,10 @@ def _build_blind_payload(analysis: AnalysisResponse) -> dict[str, Any]:
             "invalidation_price": analysis.risk.invalidation_price,
             "support_zone": analysis.risk.support_zone,
             "resistance_zone": analysis.risk.resistance_zone,
+            "risk_reward": analysis.risk.risk_reward.model_dump() if analysis.risk.risk_reward else None,
+            "position_sizing": analysis.risk.position_sizing.model_dump() if analysis.risk.position_sizing else None,
+            "historical_patterns_summary": analysis.risk.historical_patterns_summary,
+            "historical_patterns": [p.model_dump() for p in analysis.risk.historical_patterns],
             "position": analysis.risk.position_assessment.model_dump(),
         },
         "extras": {
@@ -168,9 +178,25 @@ def run_anti_sycophancy_diagnosis(
         invalidation = f"硬止损/证伪参考价：{analysis.risk.invalidation_price} 元"
         action = analysis.risk.position_assessment.action_rule
 
-    # Hard post-check safety guard: if overall_light is red, prepend a non-overridable warning
-    if analysis.risk.overall_light == "red" or analysis.market_weather.veto_active:
-        guard = "【系统硬锁】当前处于红灯/大盘熔断状态，严禁任何左侧抄底或补仓行为！"
+    # Post-check safety guard aligned with v0.2 rules:
+    # - Acute crash day (cap == 0%): non-overridable hard lock.
+    # - Slow bear (veto_active, not acute): position cap reminder (<= 10%), NOT a hard ban.
+    # - Individual stock breakdown red light: stop-loss / no-averaging-down guard.
+    cap_pct = (
+        analysis.risk.position_sizing.max_position_pct
+        if analysis.risk.position_sizing is not None
+        else analysis.market_weather.regime_position_cap_pct
+    )
+    if analysis.market_weather.is_acute_crash_day or cap_pct <= 0:
+        guard = "【系统硬锁】当日触发急跌日风控（仓位上限 0%），严禁任何买入、抄底或补仓行为。"
+        if guard not in action:
+            action = f"{guard}\n{action}"
+    elif analysis.risk.overall_light == "red":
+        guard = f"【高危风控】个股处于破位或多重硬警报区，严禁无止损抄底与亏损补仓（参考止损 {analysis.risk.invalidation_price} 元）。"
+        if guard not in action:
+            action = f"{guard}\n{action}"
+    elif analysis.market_weather.veto_active:
+        guard = f"【弱势控仓】大盘处于弱势破位区，单票仓位上限已压低至 {cap_pct:.1f}%，若试错须前置止损 {analysis.risk.invalidation_price} 元。"
         if guard not in action:
             action = f"{guard}\n{action}"
 

@@ -136,6 +136,7 @@ def create_app(
             holding_status=holding_status,
             user_cost=user_cost,
             position_pct=position_pct,
+            code=code,
         )
 
         # Prepare last 180 daily bars + up to 5 years (~265 weeks) of weekly bars (strictly PIT-safe)

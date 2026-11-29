@@ -85,6 +85,9 @@ class MarketWeather(BaseModel):
     regime_label: str
     veto_active: bool
     veto_banner: str
+    is_acute_crash_day: bool = False
+    acute_crash_reasons: list[str] = Field(default_factory=list)
+    regime_position_cap_pct: float = 15.0
     advancing: int = 0
     declining: int = 0
     flat: int = 0
@@ -172,6 +175,64 @@ class PositionAssessment(BaseModel):
     averaging_down_warning: str | None = None
 
 
+class RiskRewardPlan(BaseModel):
+    current_price: float
+    stop_price: float
+    target_1: float | None = None
+    target_2: float | None = None
+    support_1: float | None = None
+    upside_pct: float | None = None
+    downside_pct: float | None = None
+    risk_reward_ratio: float | None = None
+    atr14_pct: float
+    stop_in_atr_multiple: float | None = None
+    stop_floor_enforced: bool = False
+    target_source: Literal["cyq_resistance_peak", "resistance_zone", "none"] = "none"
+
+
+class PositionSizingPlan(BaseModel):
+    max_position_pct: float
+    market_regime_cap_pct: float
+    risk_budget_cap_pct: float | None = None
+    risk_per_trade_pct: float = 1.0
+    effective_risk_dist_pct: float
+    board_name: str
+    board_group: Literal["10cm", "20cm", "30cm"]
+    board_limit_pct: int
+    empirical_avg_slippage_pct: float = 0.0
+    empirical_worst_slippage_pct: float = 0.0
+    stress_loss_at_cap_pct: float | None = None
+    is_acute_crash_day: bool = False
+    binding_constraint: Literal["acute_crash", "market_regime", "risk_budget"]
+    board_warning: str | None = None
+    reasons: list[str] = Field(default_factory=list)
+
+
+class HistoricalPatternStat(BaseModel):
+    pattern_key: str
+    pattern_label: str
+    universe_label: str
+    horizon_days: int = 15
+    oos_n: int = 0
+    oos_distinct_signal_dates: int = 0
+    oos_top3_months_share_pct: float = 0.0
+    oos_win_rate_pct: float | None = None
+    oos_win_rate_ci95_range: tuple[float, float] | None = None
+    oos_baseline_win_rate_pct: float | None = None
+    oos_mean_diff_pp: float | None = None
+    oos_median_diff_pp: float | None = None
+    oos_date_equal_mean_pct: float | None = None
+    oos_date_range: tuple[str, str] | None = None
+    is_n: int = 0
+    is_win_rate_pct: float | None = None
+    is_win_rate_ci95_range: tuple[float, float] | None = None
+    is_mean_diff_pp: float | None = None
+    is_median_diff_pp: float | None = None
+    oos_confirmed: bool = False
+    status_label: str = "样本外未证实"
+    note: str = ""
+
+
 class RiskDashboard(BaseModel):
     overall_light: Literal["red", "yellow", "green"]
     overall_label: str
@@ -184,6 +245,10 @@ class RiskDashboard(BaseModel):
     support_zone: tuple[float, float] | None = None
     resistance_zone: tuple[float, float] | None = None
     position_assessment: PositionAssessment
+    risk_reward: RiskRewardPlan | None = None
+    position_sizing: PositionSizingPlan | None = None
+    historical_patterns: list[HistoricalPatternStat] = Field(default_factory=list)
+    historical_patterns_summary: str = "无可比历史形态（当前未命中已回测历史形态）"
 
 
 class AnalysisResponse(BaseModel):

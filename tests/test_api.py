@@ -89,6 +89,14 @@ def test_health_index_and_analyze_endpoints(tmp_path: Path):
     ultra_dates = {s["date"] for s in body["cyq"]["ultra"]["history_snapshots"]}
     assert all(w["date"] in ultra_dates for w in body["kline_weekly"])
     assert body["risk"]["position_assessment"]["holding_status"] == "holding"
+    assert body["risk"]["risk_reward"] is not None
+    assert body["risk"]["risk_reward"]["atr14_pct"] > 0
+    assert body["risk"]["position_sizing"] is not None
+    assert body["risk"]["position_sizing"]["board_group"] == "10cm"
+    assert "historical_patterns" in body["risk"]
+    assert "historical_patterns_summary" in body["risk"]
+    assert "is_acute_crash_day" in body["market_weather"]
+    assert "regime_position_cap_pct" in body["market_weather"]
 
     # Reject non-A-share ticker
     r_bad = client.get("/api/analyze?ticker=AAPL")

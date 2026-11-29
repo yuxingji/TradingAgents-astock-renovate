@@ -152,31 +152,66 @@ def aggregate_market_weather(
         elif adv_ratio > 65.0:
             signals.append(f"全市场 {adv_ratio:.1f}% 个股上涨，短线赚钱效应较强（仍需防个股追高）")
 
-    # Determine regime & hard red-card veto
+    # Acute crash day detection: >=2 indices down >=2% OR <20% advancers
+    acute_crash_reasons: list[str] = []
+    if sharp_drop_count >= 2:
+        acute_crash_reasons.append(f"{sharp_drop_count} 个核心指数单日跌幅超 2%")
+    if adv_ratio is not None and adv_ratio < 20.0:
+        acute_crash_reasons.append(f"全市场上涨家数仅 {adv_ratio:.1f}%")
+    is_acute_crash_day = bool(acute_crash_reasons)
+
+    # Determine regime & position cap (weak market lowers cap to 10%; only acute crash locks cap to 0%)
     if bear_count >= 2 or (below_60_count >= 3) or (sharp_drop_count >= 3 and below_20_count >= 3):
         regime = "bear_veto"
-        regime_label = "🔴 熊市破位 · 严禁抄底"
         veto_active = True
-        veto_banner = (
-            "系统性下跌红牌：大盘核心指数已跌破中期生命线并走弱。"
-            "历史数据中此时抄底极易抄在半山腰，系统已强制关闭所有买入建议，仅提示风控与反抽减仓！"
-        )
+        if is_acute_crash_day:
+            regime_label = "急跌日风控 · 仓位上限 0%"
+            regime_cap = 0.0
+            veto_banner = (
+                f"急跌日风控触发（{'，'.join(acute_crash_reasons)}）："
+                "当日仓位上限锁定 0%，等待波动收敛后再评估。"
+            )
+        else:
+            regime_label = "弱势破位 · 仓位上限 10%"
+            regime_cap = 10.0
+            veto_banner = (
+                "大盘核心指数跌破中期均线，按风控纪律将单票仓位上限压低至 10%（仅急跌日锁至 0%）。"
+                "注：历史回测未证实均线破位能独立预测后市涨跌，仓位上限仅作为弱势波动期的本金保护纪律。"
+            )
     elif below_20_count >= 2 or below_60_count >= 1 or (adv_ratio is not None and adv_ratio < 35.0):
         regime = "caution"
-        regime_label = "🟡 震荡分化 · 控仓防守"
         veto_active = False
-        veto_banner = (
-            "市场处于震荡分化期：大盘尚未形成全面主升浪，严禁追高和重仓，"
-            "仅观察筹码低位集中且站稳右侧趋势的标的。"
-        )
+        if is_acute_crash_day:
+            regime_label = "急跌日风控 · 仓位上限 0%"
+            regime_cap = 0.0
+            veto_banner = (
+                f"急跌日风控触发（{'，'.join(acute_crash_reasons)}）："
+                "当日仓位上限锁定 0%，等待波动回落后再评估。"
+            )
+        else:
+            regime_label = "震荡分化 · 仓位上限 15%"
+            regime_cap = 15.0
+            veto_banner = (
+                "市场处于震荡分化期：大盘尚未形成全面主升浪，单票仓位上限 15%，"
+                "严禁追高和重仓，重点核查盈亏比与止损距离。"
+            )
     else:
         regime = "bull"
-        regime_label = "🟢 趋势健康 · 仍防追高"
         veto_active = False
-        veto_banner = (
-            "大盘整体站在 20/60 日生命线上方，系统性风险较低；"
-            "但个股依然要严守筹码位置与不追高纪律。"
-        )
+        if is_acute_crash_day:
+            regime_label = "急跌日风控 · 仓位上限 0%"
+            regime_cap = 0.0
+            veto_banner = (
+                f"急跌日风控触发（{'，'.join(acute_crash_reasons)}）："
+                "即便均线结构仍在上方，当日剧烈波动下仓位上限锁定 0%。"
+            )
+        else:
+            regime_label = "趋势健康 · 仓位上限 20%"
+            regime_cap = 20.0
+            veto_banner = (
+                "大盘整体站在 20/60 日生命线上方，单票仓位上限 20%；"
+                "仍须严守筹码位置、止损距离与不追高纪律。"
+            )
 
     if not signals:
         signals.append("主要指数均线结构暂平稳，请重点核查个股长/中/短三周期筹码位置。")
@@ -188,6 +223,9 @@ def aggregate_market_weather(
         regime_label=regime_label,
         veto_active=veto_active,
         veto_banner=veto_banner,
+        is_acute_crash_day=is_acute_crash_day,
+        acute_crash_reasons=acute_crash_reasons,
+        regime_position_cap_pct=regime_cap,
         advancing=advancing,
         declining=declining,
         flat=flat,

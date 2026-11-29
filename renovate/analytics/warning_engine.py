@@ -1,31 +1,218 @@
-"""Deterministic A-share risk & anti-emotional-trading warning engine.
+"""Deterministic A-share risk, reward/risk, position-sizing & pattern-context engine.
 
 Core design philosophy:
 1. Deterministic hard rules ALWAYS come before LLM interpretation.
-2. Market-wide bear veto overrides individual stock bullish signals.
-3. Explicitly separates "healthy bull pullback" from "top breakdown / crash".
-4. Enforces Left-Side Knife Block: never issues a green buy light while price is
-   still making lower lows below a falling MA20.
-5. Translates every financial metric into plain, unmistakable Chinese for family users.
+2. Quantify structure rather than issuing binary vetoes: weak market lowers the
+   position cap to 10%; ONLY an acute crash day locks the cap to 0%.
+3. Stop-loss (`invalidation_price`) must sit at least 1x ATR14 below close so
+   normal daily noise cannot produce artificially inflated R:R ratios.
+4. Position sizing combines market-regime cap and 1% risk-per-trade budget
+   (using effective risk distance including empirical board stop slippage).
+5. Historical pattern stats are strictly loaded from reproducible backtests
+   (`reports/backtest_results.json`) with honest out-of-sample confirmation flags.
 """
 
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+import json
+from pathlib import Path
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
 
+from renovate.analytics.backtest import PATTERN_REGISTRY, board_group as _board_group
 from renovate.data.models import (
     CyqTimeframeResult,
+    HistoricalPatternStat,
     MarketWeather,
     PositionAssessment,
+    PositionSizingPlan,
     PullbackVsBreakdown,
     RiskDashboard,
+    RiskRewardPlan,
     StockExtras,
     WarningItem,
 )
+
+DEFAULT_BACKTEST_REPORT_PATH = Path(__file__).resolve().parent.parent.parent / "reports" / "backtest_results.json"
+_REPORT_CACHE: dict[str, tuple[int, dict[str, Any]]] = {}
+
+# Fallback empirical board stop-loss slippage magnitudes (positive %, used only if report file is absent)
+_DEFAULT_BOARD_SLIPPAGE: dict[str, tuple[float, float]] = {
+    "10cm": (0.18, 8.0),
+    "20cm": (0.20, 9.1),
+    "30cm": (0.30, 12.0),
+}
+
+_REGIME_CAP_FALLBACK: dict[str, float] = {
+    "bull": 20.0,
+    "caution": 15.0,
+    "bear_veto": 10.0,
+}
+
+
+def _load_backtest_report(report_path: Path = DEFAULT_BACKTEST_REPORT_PATH) -> dict[str, Any] | None:
+    """Load `reports/backtest_results.json` with mtime-based in-memory caching."""
+    try:
+        if not report_path.is_file():
+            return None
+        key = str(report_path.resolve())
+        mtime_ns = report_path.stat().st_mtime_ns
+        cached = _REPORT_CACHE.get(key)
+        if cached is not None and cached[0] == mtime_ns:
+            return cached[1]
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+        _REPORT_CACHE[key] = (mtime_ns, data)
+        return data
+    except Exception:
+        return None
+
+
+def _board_meta(code: str) -> tuple[str, Literal["10cm", "20cm", "30cm"], int]:
+    """Return (board_name, board_group, daily_limit_pct_int) for an A-share code."""
+    c = str(code or "").strip()
+    if c.startswith(("688", "689")):
+        return "科创板", "20cm", 20
+    if c.startswith(("300", "301")):
+        return "创业板", "20cm", 20
+    if c.startswith(("8", "4", "92")):
+        return "北交所", "30cm", 30
+    grp = _board_group(c) if c else "10cm"
+    return "主板", grp, 10
+
+
+def _compute_atr14_pct(df: pd.DataFrame) -> float:
+    """14-day Average True Range divided by latest close (decimal ratio, e.g. 0.045 = 4.5%)."""
+    if df is None or len(df) < 2:
+        return 0.03
+    high = df["high"].astype(float)
+    low = df["low"].astype(float)
+    close = df["close"].astype(float)
+    prev_close = close.shift(1)
+    tr = pd.concat(
+        [
+            high - low,
+            (high - prev_close).abs(),
+            (low - prev_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    # Exclude row 0 (no real previous close) when len >= 2
+    valid_tr = tr.iloc[1:]
+    window = min(14, len(valid_tr))
+    atr14 = float(valid_tr.tail(window).mean()) if window > 0 else 0.0
+    latest_close = float(close.iloc[-1])
+    if latest_close <= 0 or atr14 <= 0:
+        return 0.03
+    return max(atr14 / latest_close, 0.005)
+
+
+def _lookup_board_slippage(
+    b_group: Literal["10cm", "20cm", "30cm"],
+    report: dict[str, Any] | None,
+) -> tuple[float, float]:
+    """Return positive magnitudes (avg_slippage_pct, worst_slippage_pct) for board group."""
+    default_avg, default_worst = _DEFAULT_BOARD_SLIPPAGE.get(b_group, (0.20, 9.0))
+    if not report:
+        return default_avg, default_worst
+    csi = report.get("csi300_universe") or {}
+    board_map = csi.get("empirical_board_stop_slippage") or {}
+    entry = board_map.get(b_group)
+    if not entry:
+        return default_avg, default_worst
+    avg_mag = abs(float(entry.get("avg_stop_slippage_pct", default_avg)))
+    worst_mag = abs(float(entry.get("worst_stop_slippage_pct", default_worst)))
+    return round(avg_mag, 2), round(worst_mag, 2)
+
+
+def _evaluate_historical_patterns(
+    df: pd.DataFrame,
+    report: dict[str, Any] | None,
+) -> tuple[list[HistoricalPatternStat], str]:
+    """Evaluate locked PIT patterns on the latest bar and attach reproducible CSI 300 stats."""
+    if df is None or df.empty:
+        return [], "无可比历史形态（K 线数据不足）"
+
+    t_last = len(df) - 1
+    matched_keys: list[str] = []
+    for pkey, (_, sig_fn) in PATTERN_REGISTRY.items():
+        try:
+            if sig_fn(df, t_last):
+                matched_keys.append(pkey)
+        except Exception:
+            continue
+
+    if not matched_keys:
+        return [], "无可比历史形态（当前未命中已回测的形态A / 形态B）"
+
+    csi = (report or {}).get("csi300_universe") or {}
+    patterns_data = csi.get("patterns") or {}
+    loaded = csi.get("constituent_loaded", 300)
+    universe_label = f"沪深300当前成分股({loaded}只, 后复权hfq, 含幸存者偏差)"
+
+    results: list[HistoricalPatternStat] = []
+    for pkey in matched_keys:
+        plabel = PATTERN_REGISTRY[pkey][0]
+        pdata = patterns_data.get(pkey) or {}
+        oos_h15 = ((pdata.get("out_of_sample") or {}).get("horizons") or {}).get("15d", {}).get("hold") or {}
+        is_h15 = ((pdata.get("in_sample") or {}).get("horizons") or {}).get("15d", {}).get("hold") or {}
+
+        oos_p = oos_h15.get("pattern") or {}
+        oos_b = oos_h15.get("baseline") or {}
+        oos_d = oos_h15.get("diff") or {}
+        is_p = is_h15.get("pattern") or {}
+        is_d = is_h15.get("diff") or {}
+
+        oos_confirmed = bool(oos_h15.get("statistically_confirmed", False))
+        status_label = "样本外证实" if oos_confirmed else "样本外未证实"
+
+        oos_ci_raw = oos_p.get("win_rate_ci95_range")
+        oos_ci = (float(oos_ci_raw[0]), float(oos_ci_raw[1])) if isinstance(oos_ci_raw, (list, tuple)) and len(oos_ci_raw) == 2 else None
+        is_ci_raw = is_p.get("win_rate_ci95_range")
+        is_ci = (float(is_ci_raw[0]), float(is_ci_raw[1])) if isinstance(is_ci_raw, (list, tuple)) and len(is_ci_raw) == 2 else None
+        oos_dr_raw = oos_p.get("date_range")
+        oos_dr = (str(oos_dr_raw[0]), str(oos_dr_raw[1])) if isinstance(oos_dr_raw, (list, tuple)) and len(oos_dr_raw) == 2 else None
+
+        top3_share = float(oos_p.get("top3_months_share_pct") or 0.0)
+        note_parts = [
+            "统计基于当前沪深300成分股后复权回测，存在幸存者偏差（偏乐观上界）。",
+        ]
+        if top3_share >= 30.0:
+            note_parts.append(f"样本外信号高度聚集（前3个月占比 {top3_share:.1f}%），月度分块自举置信区间较宽。")
+        if not oos_confirmed:
+            note_parts.append("2025–2026 样本外未证实相对随机基准存在稳定正超额，仅作历史分布参考，不构成看涨依据。")
+
+        results.append(
+            HistoricalPatternStat(
+                pattern_key=pkey,
+                pattern_label=plabel,
+                universe_label=universe_label,
+                horizon_days=15,
+                oos_n=int(oos_p.get("n") or 0),
+                oos_distinct_signal_dates=int(oos_p.get("distinct_signal_dates") or 0),
+                oos_top3_months_share_pct=top3_share,
+                oos_win_rate_pct=float(oos_p["win_rate_pct"]) if oos_p.get("win_rate_pct") is not None else None,
+                oos_win_rate_ci95_range=oos_ci,
+                oos_baseline_win_rate_pct=float(oos_b["win_rate_pct"]) if oos_b.get("win_rate_pct") is not None else None,
+                oos_mean_diff_pp=float(oos_d["mean_pp"]) if oos_d.get("mean_pp") is not None else None,
+                oos_median_diff_pp=float(oos_d["median_pp"]) if oos_d.get("median_pp") is not None else None,
+                oos_date_equal_mean_pct=float(oos_p["date_equal_mean_pct"]) if oos_p.get("date_equal_mean_pct") is not None else None,
+                oos_date_range=oos_dr,
+                is_n=int(is_p.get("n") or 0),
+                is_win_rate_pct=float(is_p["win_rate_pct"]) if is_p.get("win_rate_pct") is not None else None,
+                is_win_rate_ci95_range=is_ci,
+                is_mean_diff_pp=float(is_d["mean_pp"]) if is_d.get("mean_pp") is not None else None,
+                is_median_diff_pp=float(is_d["median_pp"]) if is_d.get("median_pp") is not None else None,
+                oos_confirmed=oos_confirmed,
+                status_label=status_label,
+                note="".join(note_parts),
+            )
+        )
+
+    labels = "；".join(f"{r.pattern_label}（{r.status_label}）" for r in results)
+    return results, f"当前命中 {len(results)} 项已回测形态：{labels}"
 
 
 def _compute_atr_ratio(df: pd.DataFrame) -> float:
@@ -252,15 +439,15 @@ def evaluate_pullback_vs_breakdown(
     if breakdown_score >= 4 and dd_from_60d_pct <= -8.0:
         return PullbackVsBreakdown(
             verdict="top_breakdown",
-            verdict_label="🔴 见顶瓦解 / 派发破位（绝非回踩！）",
+            verdict_label="见顶瓦解 / 派发破位（非健康回踩）",
             risk_level="red",
-            summary="大周期筹码松动/破位伴随明显杀跌，这属于【趋势瓦解】而不是【牛市健康回踩】，切勿幻想马上创出新高！",
+            summary="大周期筹码松动/破位伴随明显杀跌，这属于【趋势瓦解】而不是【牛市健康回踩】，切勿幻想马上创出新高。",
             checklist=checklist,
         )
     if latest_close < ma20 and ma20 < ma20_prev and latest_close < ma60 and ma60 <= ma60_prev:
         return PullbackVsBreakdown(
             verdict="downtrend_knife",
-            verdict_label="🔴 下降通道（左侧接飞刀高危区）",
+            verdict_label="下降通道（左侧接飞刀高危区）",
             risk_level="red",
             summary="中短期均线同步向下发散、上方堆积套牢盘，仍在下跌通道中，严禁盲目抄底和补仓。",
             checklist=checklist,
@@ -268,22 +455,22 @@ def evaluate_pullback_vs_breakdown(
     if bias_ma20_pct >= 12.0 or (bias_ma20_pct >= 6.0 and cyq_short.latest.profit_ratio >= 92.0):
         return PullbackVsBreakdown(
             verdict="uptrend_extended",
-            verdict_label="🟡 短期过热 / 追高偏离区",
+            verdict_label="短期过热 / 追高偏离区",
             risk_level="yellow",
-            summary=f"短期涨幅偏离 20 日均线 {bias_ma20_pct:+.1f}%（短线获利盘 {cyq_short.latest.profit_ratio:.0f}%），此时追买极易买在短期山顶。",
+            summary=f"短期涨幅偏离 20 日均线 {bias_ma20_pct:+.1f}%（短线获利盘 {cyq_short.latest.profit_ratio:.0f}%），此时追买极易买在短期高位。",
             checklist=checklist,
         )
     if latest_close >= ma60 and dd_from_60d_pct <= -4.0 and breakdown_score <= 1:
         return PullbackVsBreakdown(
             verdict="healthy_pullback",
-            verdict_label="🟢 暂属温和回踩（需守住支撑峰）",
+            verdict_label="暂属温和回踩（需守住支撑峰）",
             risk_level="green",
             summary="中期均线与大周期筹码尚未破坏，回调量能相对克制；但仍须设定明确跌破止损位，绝不无脑满仓。",
             checklist=checklist,
         )
     return PullbackVsBreakdown(
         verdict="neutral_consolidation",
-        verdict_label="🟡 震荡换手整理期",
+        verdict_label="震荡换手整理期",
         risk_level="yellow",
         summary="多空在当前筹码中枢拉锯，等待明确放量突破压力峰或缩量回踩支撑峰企稳。",
         checklist=checklist,
@@ -298,8 +485,10 @@ def evaluate_risk_dashboard(
     holding_status: Literal["watching", "holding"] = "watching",
     user_cost: float | None = None,
     position_pct: float | None = None,
+    code: str = "",
+    backtest_report: dict[str, Any] | None = None,
 ) -> RiskDashboard:
-    """Run all deterministic hard rules and build the Mom-friendly Risk Dashboard."""
+    """Run deterministic risk, R:R, position-cap, and empirical pattern evaluation."""
     cyq_long = cyq_map["long"]
     cyq_mid = cyq_map["mid"]
     cyq_short = cyq_map["short"]
@@ -313,16 +502,27 @@ def evaluate_risk_dashboard(
     pullback = evaluate_pullback_vs_breakdown(df, cyq_long, cyq_mid, cyq_short)
     hard_warnings: list[WarningItem] = []
 
-    # 1. Market-wide red-card veto
-    if market_weather.veto_active:
+    # 1. Market-wide regime / acute crash warning
+    if market_weather.is_acute_crash_day:
         hard_warnings.append(
             WarningItem(
                 code="MARKET_BEAR_VETO",
                 severity="red",
-                category="大盘总开关",
-                title="大盘破位一票否决（严禁抄底）",
+                category="大盘风控",
+                title="急跌日风控触发（当日仓位上限锁定 0%）",
                 detail=market_weather.veto_banner,
-                metric_value=market_weather.regime_label,
+                metric_value="仓位上限 0%",
+            )
+        )
+    elif market_weather.veto_active:
+        hard_warnings.append(
+            WarningItem(
+                code="MARKET_BEAR_VETO",
+                severity="yellow",
+                category="大盘风控",
+                title="大盘弱势破位（单票仓位上限压低至 10%）",
+                detail=market_weather.veto_banner,
+                metric_value="仓位上限 10%",
             )
         )
 
@@ -537,13 +737,19 @@ def evaluate_risk_dashboard(
             "detail": "长周期状态: " + cyq_long.migration.status,
         },
         {
-            "label": "④ 大盘气象站未触发熊市红牌熔断",
-            "passed": not market_weather.veto_active,
+            "label": "④ 大盘未处弱势破位或急跌日风控状态",
+            "passed": (not market_weather.veto_active) and (not market_weather.is_acute_crash_day),
             "detail": market_weather.regime_label,
         },
     ]
     # Keep left_side_blocked strictly aligned with all 4 displayed right-side gate conditions
-    left_side_blocked = (not above_rising_ma20) or (not no_new_low) or (not not_distributing) or market_weather.veto_active
+    left_side_blocked = (
+        (not above_rising_ma20)
+        or (not no_new_low)
+        or (not not_distributing)
+        or market_weather.veto_active
+        or market_weather.is_acute_crash_day
+    )
 
     # Support / Resistance / Invalidation price
     support_peaks = [z.price for z in cyq_mid.peak_zones if z.kind in ("support", "current")]
@@ -563,42 +769,182 @@ def evaluate_risk_dashboard(
         resistance_zone = (round(latest_close * 1.03, 2), round(cyq_mid.latest.p85, 2))
 
     # Actionable protective stop-loss: pick the CLOSER (higher) of recent 10d low
-    # vs mid-term p15 support, bounded within [-10%, -1.5%] below latest close so
-    # an already-rallied stock never shows an unusable -35% stop-loss.
+    # vs mid-term p15 support, while enforcing a minimum distance of max(1.5%, 1x ATR14)
+    # below close so normal daily volatility never creates an artificially inflated R:R.
+    atr14_ratio = _compute_atr14_pct(df)
+    atr14_pct_val = round(atr14_ratio * 100.0, 2)
+    min_stop_dist = max(0.015, atr14_ratio)
+    max_stop_dist = min(0.25, max(0.10, min_stop_dist * 1.5))
+
     raw_stop = max(recent_low_10 * 0.985, cyq_mid.latest.p15 * 0.98)
-    floor_stop = latest_close * 0.90
-    ceiling_stop = latest_close * 0.985
+    floor_stop = latest_close * (1.0 - max_stop_dist)
+    ceiling_stop = latest_close * (1.0 - min_stop_dist)
+    stop_floor_enforced = raw_stop > ceiling_stop
     invalidation_price = round(min(max(raw_stop, floor_stop), ceiling_stop), 2)
 
-    # Overall traffic light:
-    # Market-wide bear veto is an UNCONDITIONAL red card (一票否决): never downgrade
-    # to yellow or suggest any entry/position size during a bear-market breakdown.
+    # Risk / Reward plan (backend source of truth)
+    target_peaks = sorted(
+        [z.price for z in cyq_mid.peak_zones if z.kind == "resistance" and z.price > latest_close * 1.005]
+    )
+    target_source: Literal["cyq_resistance_peak", "resistance_zone", "none"] = "none"
+    if target_peaks:
+        target_source = "cyq_resistance_peak"
+        target_1 = round(target_peaks[0], 2)
+        target_2 = round(target_peaks[1], 2) if len(target_peaks) >= 2 else None
+    elif resistance_zone and resistance_zone[0] > latest_close * 1.005:
+        target_source = "resistance_zone"
+        target_1 = round(resistance_zone[0], 2)
+        target_2 = round(resistance_zone[1], 2) if resistance_zone[1] > resistance_zone[0] * 1.005 else None
+    else:
+        target_1 = None
+        target_2 = None
+
+    lower_peaks = sorted(
+        [z.price for z in cyq_mid.peak_zones if z.price < latest_close * 0.995],
+        reverse=True,
+    )
+    support_1 = round(lower_peaks[0], 2) if lower_peaks else None
+
+    upside_pct = round((target_1 / latest_close - 1.0) * 100.0, 2) if (target_1 and latest_close > 0) else None
+    downside_pct = (
+        round((1.0 - invalidation_price / latest_close) * 100.0, 2)
+        if (latest_close > 0 and invalidation_price < latest_close)
+        else None
+    )
+    risk_reward_ratio = (
+        round(upside_pct / downside_pct, 2)
+        if (upside_pct is not None and downside_pct is not None and downside_pct > 0)
+        else None
+    )
+    stop_in_atr_multiple = (
+        round(downside_pct / atr14_pct_val, 2)
+        if (downside_pct is not None and atr14_pct_val > 0)
+        else None
+    )
+
+    risk_reward = RiskRewardPlan(
+        current_price=round(latest_close, 2),
+        stop_price=invalidation_price,
+        target_1=target_1,
+        target_2=target_2,
+        support_1=support_1,
+        upside_pct=upside_pct,
+        downside_pct=downside_pct,
+        risk_reward_ratio=risk_reward_ratio,
+        atr14_pct=atr14_pct_val,
+        stop_in_atr_multiple=stop_in_atr_multiple,
+        stop_floor_enforced=stop_floor_enforced,
+        target_source=target_source,
+    )
+
+    # Load reproducible backtest report (for empirical slippage & historical pattern stats)
+    report = backtest_report if backtest_report is not None else _load_backtest_report()
+
+    # Position sizing plan: min(market_regime_cap, 1% risk budget / effective_risk_dist)
+    b_name, b_group, b_limit = _board_meta(code)
+    emp_avg_slip, emp_worst_slip = _lookup_board_slippage(b_group, report)
+    base_risk_dist_pct = max(downside_pct or 0.0, atr14_pct_val)
+    effective_risk_dist_pct = round(base_risk_dist_pct + emp_avg_slip, 2)
+    risk_per_trade_pct = 1.0
+    risk_budget_cap_pct = (
+        round(min(100.0, (risk_per_trade_pct / (effective_risk_dist_pct / 100.0))), 1)
+        if effective_risk_dist_pct > 0
+        else None
+    )
+
+    if market_weather.is_acute_crash_day:
+        market_regime_cap_pct = 0.0
+        max_position_pct = 0.0
+        binding_constraint: Literal["acute_crash", "market_regime", "risk_budget"] = "acute_crash"
+        sizing_reasons = [
+            f"急跌日风控触发（{'，'.join(market_weather.acute_crash_reasons) or '多指数急跌'}），当日仓位上限锁定 0%"
+        ]
+    else:
+        market_regime_cap_pct = (
+            float(market_weather.regime_position_cap_pct)
+            if market_weather.regime_position_cap_pct > 0
+            else _REGIME_CAP_FALLBACK.get(market_weather.regime, 15.0)
+        )
+        if risk_budget_cap_pct is not None and risk_budget_cap_pct < market_regime_cap_pct:
+            max_position_pct = round(risk_budget_cap_pct, 1)
+            binding_constraint = "risk_budget"
+        else:
+            max_position_pct = round(market_regime_cap_pct, 1)
+            binding_constraint = "market_regime"
+        sizing_reasons = [
+            f"大盘环境（{market_weather.regime_label}）对应上限 {market_regime_cap_pct:.0f}%",
+            f"有效止损风险距离 {effective_risk_dist_pct:.2f}%（止损/ATR14 {base_risk_dist_pct:.2f}% + 板块均值滑点 {emp_avg_slip:.2f}%），按单笔亏损 ≤1% 对应仓位 {risk_budget_cap_pct:.1f}%",
+            f"取较小值 -> 单票仓位上限 {max_position_pct:.1f}%",
+        ]
+
+    stress_loss_at_cap_pct = (
+        round(max_position_pct * ((downside_pct or 0.0) + emp_worst_slip) / 100.0, 2)
+        if max_position_pct > 0
+        else 0.0
+    )
+    board_warning = (
+        f"{b_name} ±{b_limit}% 涨跌幅，隔夜跳空可能直接穿越止损位"
+        f"（沪深300后复权回测该板块历史最大止损滑点 {emp_worst_slip:.1f}%）"
+        if b_limit >= 20
+        else None
+    )
+
+    position_sizing = PositionSizingPlan(
+        max_position_pct=max_position_pct,
+        market_regime_cap_pct=market_regime_cap_pct,
+        risk_budget_cap_pct=risk_budget_cap_pct,
+        risk_per_trade_pct=risk_per_trade_pct,
+        effective_risk_dist_pct=effective_risk_dist_pct,
+        board_name=b_name,
+        board_group=b_group,
+        board_limit_pct=b_limit,
+        empirical_avg_slippage_pct=emp_avg_slip,
+        empirical_worst_slippage_pct=emp_worst_slip,
+        stress_loss_at_cap_pct=stress_loss_at_cap_pct,
+        is_acute_crash_day=market_weather.is_acute_crash_day,
+        binding_constraint=binding_constraint,
+        board_warning=board_warning,
+        reasons=sizing_reasons,
+    )
+
+    # Historical pattern stats (strictly matched on latest bar; never emits "机会" labels)
+    historical_patterns, historical_patterns_summary = _evaluate_historical_patterns(df, report)
+
+    # Overall status light (v0.2口径: weak market lowers cap to 10%, ONLY acute crash locks cap to 0%)
     stock_red_count = sum(
         1 for w in hard_warnings if w.severity == "red" and w.code != "MARKET_BEAR_VETO"
     )
-    stock_right_side_strong = no_new_low and above_rising_ma20 and not_distributing and stock_red_count == 0
 
-    if market_weather.veto_active or pullback.risk_level == "red" or stock_red_count >= 2:
+    if market_weather.is_acute_crash_day:
         overall_light: Literal["red", "yellow", "green"] = "red"
-        overall_label = "🔴 高危红灯 · 严禁买入/抄底"
-        if market_weather.veto_active and stock_right_side_strong:
-            overall_headline = (
-                "大盘系统性红牌一票否决！即便该股短期抗跌，熊市中逆势抱团股极易后期补跌，"
-                "严禁任何买入、抄底与补仓。"
-            )
-        elif market_weather.veto_active:
-            overall_headline = "大盘系统性红牌一票否决！管住手就是赚到，严禁任何左侧抄底与补仓行为。"
-        else:
-            overall_headline = "触发硬风控红灯！当前严禁追高、严禁左侧抄底、严禁亏损补仓。"
+        overall_label = "急跌日风控 · 仓位上限 0%"
+        overall_headline = (
+            f"触发急跌日风控（{'，'.join(market_weather.acute_crash_reasons) or '多指数急跌'}）："
+            "当日仓位上限锁定 0%，等待波动回落后再评估，严禁左侧抄底与补仓。"
+        )
+    elif pullback.risk_level == "red" or stock_red_count >= 2:
+        overall_light = "red"
+        overall_label = "个股高危破位 · 严守止损"
+        overall_headline = "个股触发破位或多重硬风控警报：当前严禁追高、严禁左侧接飞刀、严禁亏损补仓。"
+    elif market_weather.veto_active:
+        overall_light = "yellow"
+        overall_label = f"大盘弱势 · 仓位上限 {max_position_pct:.0f}%"
+        overall_headline = (
+            f"大盘处于弱势破位区，单票仓位上限已压低至 {max_position_pct:.1f}%（仅急跌日锁至 0%）；"
+            f"如按盈亏比试错，进场前须写死跌破 {invalidation_price:.2f} 元止损。"
+        )
     elif left_side_blocked or stock_red_count == 1 or pullback.risk_level == "yellow":
         overall_light = "yellow"
-        overall_label = "🟡 谨慎黄灯 · 观察为主"
-        overall_headline = "右侧条件尚未全部满足或存在局部筹码隐患，仅可轻仓观察，切勿冲动重仓。"
+        overall_label = f"谨慎观察 · 仓位上限 {max_position_pct:.0f}%"
+        overall_headline = (
+            f"右侧条件尚未全部满足或存在局部筹码隐患，单票仓位上限 {max_position_pct:.1f}%，切勿冲动重仓。"
+        )
     else:
         overall_light = "green"
-        overall_label = "🟢 结构可控 · 严守止损"
+        overall_label = f"结构可控 · 仓位上限 {max_position_pct:.0f}%"
         overall_headline = (
-            f"大盘与筹码结构相对健康；若操作须严守分批轻仓纪律，有效跌破 {invalidation_price:.2f} 元无条件认错离场。"
+            f"大盘与筹码结构相对健康，单票仓位上限 {max_position_pct:.1f}%；"
+            f"有效跌破 {invalidation_price:.2f} 元无条件认错离场。"
         )
 
     # Position assessment (watching vs holding)
@@ -611,6 +957,8 @@ def evaluate_risk_dashboard(
         overall_light=overall_light,
         invalidation_price=invalidation_price,
         resistance_zone=resistance_zone,
+        max_position_pct=max_position_pct,
+        is_acute_crash_day=market_weather.is_acute_crash_day,
     )
 
     return RiskDashboard(
@@ -625,6 +973,10 @@ def evaluate_risk_dashboard(
         support_zone=support_zone,
         resistance_zone=resistance_zone,
         position_assessment=position,
+        risk_reward=risk_reward,
+        position_sizing=position_sizing,
+        historical_patterns=historical_patterns,
+        historical_patterns_summary=historical_patterns_summary,
     )
 
 
@@ -637,14 +989,24 @@ def _build_position_assessment(
     overall_light: Literal["red", "yellow", "green"],
     invalidation_price: float,
     resistance_zone: tuple[float, float] | None,
+    max_position_pct: float = 20.0,
+    is_acute_crash_day: bool = False,
 ) -> PositionAssessment:
     if holding_status == "watching" or user_cost is None or user_cost <= 0:
-        if overall_light == "red":
-            rule = "当前亮红灯：彻底管住手，先点下方「手痒模拟抄底」记录，绝不动用真钱！"
+        if is_acute_crash_day or max_position_pct <= 0:
+            rule = "当日触发急跌日风控（仓位上限 0%）：严禁动用真钱抄底，可先通过模拟本记录跟踪。"
+        elif overall_light == "red":
+            rule = "个股触发破位高危警报：暂不入场，等待结构修复后再重新核算盈亏比与止损位。"
         elif overall_light == "yellow":
-            rule = f"当前亮黄灯：耐心等待右侧企稳信号全部变绿，或缩量回踩支撑区再评估，切忌一把梭哈。"
+            rule = (
+                f"当前单票仓位上限 {max_position_pct:.1f}%：右侧条件尚未完全共振或大盘偏弱，"
+                f"若小仓试错须前置跌破 {invalidation_price:.2f} 元硬止损。"
+            )
         else:
-            rule = f"满足右侧基础条件：单票仓位绝不超过总资金 20%，进场前先写死跌破 {invalidation_price:.2f} 元止损。"
+            rule = (
+                f"满足右侧基础条件：单票仓位上限 {max_position_pct:.1f}%，"
+                f"进场前先写死跌破 {invalidation_price:.2f} 元止损。"
+            )
         return PositionAssessment(
             holding_status="watching",
             zone_description=f"当前空仓观察中。市场中期平均成本 {avg_cost:.2f} 元，现价 {latest_close:.2f} 元。",
@@ -658,8 +1020,8 @@ def _build_position_assessment(
     averaging_warn = None
     if pnl_pct <= -5.0:
         averaging_warn = (
-            f"🚨 严禁亏损补仓！你当前浮亏 {abs(pnl_pct):.1f}%（需上涨 +{recovery_needed:.1f}% 才能回本）。"
-            "在未重新站稳右侧趋势前，补仓摊低成本只会成倍放大真实亏损金额！"
+            f"严禁亏损补仓：当前浮亏 {abs(pnl_pct):.1f}%（需上涨 +{recovery_needed:.1f}% 才能回本）。"
+            "在未重新站稳右侧趋势前，补仓摊低成本只会成倍放大真实亏损金额。"
         )
 
     if user_cost > avg_cost * 1.08:
@@ -672,10 +1034,10 @@ def _build_position_assessment(
     if pnl_pct <= -8.0:
         res_txt = f"（上方阻力区 {resistance_zone[0]:.2f}–{resistance_zone[1]:.2f}）" if resistance_zone else ""
         action_rule = (
-            f"已深度浮亏 {pnl_pct:.1f}%：切忌赌徒心理盲目补仓！若大盘或个股亮红灯，利用缩量反抽至压力区{res_txt}分批降仓，保留东山再起的本金。"
+            f"已深度浮亏 {pnl_pct:.1f}%：切忌赌徒心理盲目补仓；若结构继续走弱，利用反抽至压力区{res_txt}分批降仓，保留本金。"
         )
-    elif overall_light == "red":
-        action_rule = f"系统亮红灯！若仍有盈利或小亏，优先锁定利润/减仓防深套，有效跌破 {invalidation_price:.2f} 元坚决执行纪律。"
+    elif is_acute_crash_day or overall_light == "red":
+        action_rule = f"触发高危/急跌风控：若有盈利或小亏优先控仓防深套，有效跌破 {invalidation_price:.2f} 元坚决执行止损纪律。"
     else:
         action_rule = f"当前浮盈/盈亏 {pnl_pct:+.1f}%：守住止损/止盈底线 {invalidation_price:.2f} 元，不破位可按计划持有，忌频繁情绪化倒腾。"
 
