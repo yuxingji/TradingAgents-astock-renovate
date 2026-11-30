@@ -1,0 +1,2646 @@
+{
+  "generated_at": "2026-11-30 13:52:53 +0800",
+  "price_adjustment": "hfq",
+  "params": {
+    "radar_params": {
+      "etf_codes": [
+        "510300",
+        "510310",
+        "510050"
+      ],
+      "etf_lookback_days": 60,
+      "etf_surge_percentile": 95.0,
+      "fflow_sum_days": 5,
+      "fflow_top_pct": 0.1,
+      "fflow_min_cross_section": 50,
+      "fflow_surged_pct_chg": 7.0,
+      "late_clv_min": 0.8,
+      "late_pct_chg_min": -2.0,
+      "late_pct_chg_max": 4.0,
+      "late_vol_window": 20,
+      "late_vol_min_ratio": 1.15,
+      "late_vol_max_ratio": 2.2
+    },
+    "execution_params": {
+      "horizons": [
+        5,
+        15
+      ],
+      "cooldown_days": 10,
+      "round_trip_cost": 0.002,
+      "stop_loss_pct": 0.08,
+      "warmup_bars": 60,
+      "bootstrap_resamples": 2000,
+      "bootstrap_seed": 20261129,
+      "in_sample_start": "2021-01-01",
+      "in_sample_end": "2024-12-31",
+      "out_of_sample_start": "2025-01-01",
+      "out_of_sample_end": "2026-12-31"
+    }
+  },
+  "study_1_broad_etf_surge": {
+    "study": "broad_etf_single_day_share_surge",
+    "etf_codes": [
+      "510300",
+      "510310",
+      "510050"
+    ],
+    "target_index": "000300",
+    "params": {
+      "etf_codes": [
+        "510300",
+        "510310",
+        "510050"
+      ],
+      "etf_lookback_days": 60,
+      "etf_surge_percentile": 95.0,
+      "fflow_sum_days": 5,
+      "fflow_top_pct": 0.1,
+      "fflow_min_cross_section": 50,
+      "fflow_surged_pct_chg": 7.0,
+      "late_clv_min": 0.8,
+      "late_pct_chg_min": -2.0,
+      "late_pct_chg_max": 4.0,
+      "late_vol_window": 20,
+      "late_vol_min_ratio": 1.15,
+      "late_vol_max_ratio": 2.2
+    },
+    "etf_share_days_loaded": 1512,
+    "oos_confirmed_5d": false,
+    "oos_confirmed_15d": false,
+    "oos_confirmed": false,
+    "splits": {
+      "in_sample": {
+        "window": [
+          "2021-01-01",
+          "2024-12-31"
+        ],
+        "valid_etf_days": 969,
+        "surge_signal_days_raw": 69,
+        "horizons": {
+          "5d": {
+            "pattern": {
+              "n": 36,
+              "distinct_signal_dates": 36,
+              "distinct_months": 27,
+              "top3_months_share_pct": 16.7,
+              "top3_months": [
+                [
+                  "2021-03",
+                  2
+                ],
+                [
+                  "2021-04",
+                  2
+                ],
+                [
+                  "2021-09",
+                  2
+                ]
+              ],
+              "skipped_limit_up": 0,
+              "insufficient_sample": false,
+              "win_rate_pct": 52.8,
+              "win_rate_ci95_range": [
+                35.5,
+                70.0
+              ],
+              "ci_method": "monthly_block_bootstrap",
+              "median_pct": 0.4,
+              "mean_pct": 0.13,
+              "date_equal_mean_pct": 0.13,
+              "p10_pct": -2.53,
+              "worst_pct": -5.19,
+              "best_pct": 7.24,
+              "stop_triggered_count": 0,
+              "stop_triggered_pct": 0.0,
+              "stop_gap_through_count": 0,
+              "limit_down_blocked_trades": 0,
+              "avg_stop_slippage_pct": 0.0,
+              "p95_stop_slippage_pct": 0.0,
+              "worst_stop_slippage_pct": 0.0,
+              "date_range": [
+                "2021-01-29",
+                "2024-09-26"
+              ]
+            },
+            "baseline": {
+              "n": 97,
+              "distinct_signal_dates": 97,
+              "distinct_months": 48,
+              "top3_months_share_pct": 9.3,
+              "top3_months": [
+                [
+                  "2021-08",
+                  3
+                ],
+                [
+                  "2021-12",
+                  3
+                ],
+                [
+                  "2022-03",
+                  3
+                ]
+              ],
+              "skipped_limit_up": 0,
+              "insufficient_sample": false,
+              "win_rate_pct": 45.4,
+              "win_rate_ci95_range": [
+                35.5,
+                55.0
+              ],
+              "ci_method": "monthly_block_bootstrap",
+              "median_pct": -0.49,
+              "mean_pct": 0.0,
+              "date_equal_mean_pct": 0.0,
+              "p10_pct": -3.34,
+              "worst_pct": -9.28,
+              "best_pct": 15.81,
+              "stop_triggered_count": 0,
+              "stop_triggered_pct": 0.0,
+              "stop_gap_through_count": 0,
+              "limit_down_blocked_trades": 0,
+              "avg_stop_slippage_pct": 0.0,
+              "p95_stop_slippage_pct": 0.0,
+              "worst_stop_slippage_pct": 0.0,
+              "date_range": [
+                "2021-01-04",
+                "2024-12-19"
+              ]
+            },
+            "diff": {
+              "win_rate_pp": 7.4,
+              "median_pp": 0.89,
+              "mean_pp": 0.13,
+              "date_equal_mean_pp": 0.13,
+              "p10_pp": 0.81,
+              "worst_pp": 4.09
+            },
+            "statistically_confirmed": false
+          },
+          "15d": {
+            "pattern": {
+              "n": 36,
+              "distinct_signal_dates": 36,
+              "distinct_months": 27,
+              "top3_months_share_pct": 16.7,
+              "top3_months": [
+                [
+                  "2021-03",
+                  2
+                ],
+                [
+                  "2021-04",
+                  2
+                ],
+                [
+                  "2021-09",
+                  2
+                ]
+              ],
+              "skipped_limit_up": 0,
+              "insufficient_sample": false,
+              "win_rate_pct": 47.2,
+              "win_rate_ci95_range": [
+                29.7,
+                65.6
+              ],
+              "ci_method": "monthly_block_bootstrap",
+              "median_pct": -0.62,
+              "mean_pct": -0.31,
+              "date_equal_mean_pct": -0.31,
+              "p10_pct": -5.0,
+              "worst_pct": -7.4,
+              "best_pct": 9.16,
+              "stop_triggered_count": 0,
+              "stop_triggered_pct": 0.0,
+              "stop_gap_through_count": 0,
+              "limit_down_blocked_trades": 0,
+              "avg_stop_slippage_pct": 0.0,
+              "p95_stop_slippage_pct": 0.0,
+              "worst_stop_slippage_pct": 0.0,
+              "date_range": [
+                "2021-01-29",
+                "2024-09-26"
+              ]
+            },
+            "baseline": {
+              "n": 97,
+              "distinct_signal_dates": 97,
+              "distinct_months": 48,
+              "top3_months_share_pct": 9.3,
+              "top3_months": [
+                [
+                  "2021-08",
+                  3
+                ],
+                [
+                  "2021-12",
+                  3
+                ],
+                [
+                  "2022-03",
+                  3
+                ]
+              ],
+              "skipped_limit_up": 0,
+              "insufficient_sample": false,
+              "win_rate_pct": 43.3,
+              "win_rate_ci95_range": [
+                33.3,
+                53.6
+              ],
+              "ci_method": "monthly_block_bootstrap",
+              "median_pct": -0.76,
+              "mean_pct": -0.36,
+              "date_equal_mean_pct": -0.36,
+              "p10_pct": -5.55,
+              "worst_pct": -10.08,
+              "best_pct": 22.75,
+              "stop_triggered_count": 0,
+              "stop_triggered_pct": 0.0,
+              "stop_gap_through_count": 0,
+              "limit_down_blocked_trades": 0,
+              "avg_stop_slippage_pct": 0.0,
+              "p95_stop_slippage_pct": 0.0,
+              "worst_stop_slippage_pct": 0.0,
+              "date_range": [
+                "2021-01-04",
+                "2024-12-19"
+              ]
+            },
+            "diff": {
+              "win_rate_pp": 3.9,
+              "median_pp": 0.14,
+              "mean_pp": 0.05,
+              "date_equal_mean_pp": 0.05,
+              "p10_pp": 0.55,
+              "worst_pp": 2.68
+            },
+            "statistically_confirmed": false
+          }
+        }
+      },
+      "out_of_sample": {
+        "window": [
+          "2025-01-01",
+          "2026-12-31"
+        ],
+        "valid_etf_days": 461,
+        "surge_signal_days_raw": 36,
+        "horizons": {
+          "5d": {
+            "pattern": {
+              "n": 15,
+              "distinct_signal_dates": 15,
+              "distinct_months": 13,
+              "top3_months_share_pct": 33.3,
+              "top3_months": [
+                [
+                  "2026-03",
+                  2
+                ],
+                [
+                  "2026-11",
+                  2
+                ],
+                [
+                  "2025-02",
+                  1
+                ]
+              ],
+              "skipped_limit_up": 0,
+              "insufficient_sample": false,
+              "win_rate_pct": 60.0,
+              "win_rate_ci95_range": [
+                33.3,
+                82.4
+              ],
+              "ci_method": "monthly_block_bootstrap",
+              "median_pct": 0.61,
+              "mean_pct": 0.73,
+              "date_equal_mean_pct": 0.73,
+              "p10_pct": -1.63,
+              "worst_pct": -2.2,
+              "best_pct": 4.34,
+              "stop_triggered_count": 0,
+              "stop_triggered_pct": 0.0,
+              "stop_gap_through_count": 0,
+              "limit_down_blocked_trades": 0,
+              "avg_stop_slippage_pct": 0.0,
+              "p95_stop_slippage_pct": 0.0,
+              "worst_stop_slippage_pct": 0.0,
+              "date_range": [
+                "2025-02-06",
+                "2026-11-20"
+              ]
+            },
+            "baseline": {
+              "n": 46,
+              "distinct_signal_dates": 46,
+              "distinct_months": 23,
+              "top3_months_share_pct": 19.6,
+              "top3_months": [
+                [
+                  "2025-08",
+                  3
+                ],
+                [
+                  "2025-12",
+                  3
+                ],
+                [
+                  "2026-07",
+                  3
+                ]
+              ],
+              "skipped_limit_up": 0,
+              "insufficient_sample": false,
+              "win_rate_pct": 45.7,
+              "win_rate_ci95_range": [
+                30.2,
+                60.9
+              ],
+              "ci_method": "monthly_block_bootstrap",
+              "median_pct": -0.23,
+              "mean_pct": 0.06,
+              "date_equal_mean_pct": 0.06,
+              "p10_pct": -2.29,
+              "worst_pct": -3.77,
+              "best_pct": 5.75,
+              "stop_triggered_count": 0,
+              "stop_triggered_pct": 0.0,
+              "stop_gap_through_count": 0,
+              "limit_down_blocked_trades": 0,
+              "avg_stop_slippage_pct": 0.0,
+              "p95_stop_slippage_pct": 0.0,
+              "worst_stop_slippage_pct": 0.0,
+              "date_range": [
+                "2025-01-02",
+                "2026-11-13"
+              ]
+            },
+            "diff": {
+              "win_rate_pp": 14.3,
+              "median_pp": 0.84,
+              "mean_pp": 0.67,
+              "date_equal_mean_pp": 0.67,
+              "p10_pp": 0.66,
+              "worst_pp": 1.57
+            },
+            "statistically_confirmed": false
+          },
+          "15d": {
+            "pattern": {
+              "n": 14,
+              "distinct_signal_dates": 14,
+              "distinct_months": 13,
+              "top3_months_share_pct": 28.6,
+              "top3_months": [
+                [
+                  "2026-03",
+                  2
+                ],
+                [
+                  "2025-02",
+                  1
+                ],
+                [
+                  "2025-04",
+                  1
+                ]
+              ],
+              "skipped_limit_up": 0,
+              "insufficient_sample": false,
+              "win_rate_pct": 57.1,
+              "win_rate_ci95_range": [
+                30.8,
+                80.0
+              ],
+              "ci_method": "monthly_block_bootstrap",
+              "median_pct": 0.94,
+              "mean_pct": 0.7,
+              "date_equal_mean_pct": 0.7,
+              "p10_pct": -3.79,
+              "worst_pct": -4.45,
+              "best_pct": 8.7,
+              "stop_triggered_count": 0,
+              "stop_triggered_pct": 0.0,
+              "stop_gap_through_count": 0,
+              "limit_down_blocked_trades": 0,
+              "avg_stop_slippage_pct": 0.0,
+              "p95_stop_slippage_pct": 0.0,
+              "worst_stop_slippage_pct": 0.0,
+              "date_range": [
+                "2025-02-06",
+                "2026-11-03"
+              ]
+            },
+            "baseline": {
+              "n": 45,
+              "distinct_signal_dates": 45,
+              "distinct_months": 22,
+              "top3_months_share_pct": 20.0,
+              "top3_months": [
+                [
+                  "2025-08",
+                  3
+                ],
+                [
+                  "2025-12",
+                  3
+                ],
+                [
+                  "2026-07",
+                  3
+                ]
+              ],
+              "skipped_limit_up": 0,
+              "insufficient_sample": false,
+              "win_rate_pct": 46.7,
+              "win_rate_ci95_range": [
+                30.2,
+                62.2
+              ],
+              "ci_method": "monthly_block_bootstrap",
+              "median_pct": -0.07,
+              "mean_pct": 0.25,
+              "date_equal_mean_pct": 0.25,
+              "p10_pct": -3.54,
+              "worst_pct": -7.44,
+              "best_pct": 10.48,
+              "stop_triggered_count": 0,
+              "stop_triggered_pct": 0.0,
+              "stop_gap_through_count": 0,
+              "limit_down_blocked_trades": 0,
+              "avg_stop_slippage_pct": 0.0,
+              "p95_stop_slippage_pct": 0.0,
+              "worst_stop_slippage_pct": 0.0,
+              "date_range": [
+                "2025-01-02",
+                "2026-10-30"
+              ]
+            },
+            "diff": {
+              "win_rate_pp": 10.4,
+              "median_pp": 1.01,
+              "mean_pp": 0.45,
+              "date_equal_mean_pp": 0.45,
+              "p10_pp": -0.25,
+              "worst_pp": 2.99
+            },
+            "statistically_confirmed": false
+          }
+        }
+      },
+      "full": {
+        "window": [
+          "2021-01-01",
+          "2026-12-31"
+        ],
+        "valid_etf_days": 1430,
+        "surge_signal_days_raw": 105,
+        "horizons": {
+          "5d": {
+            "pattern": {
+              "n": 51,
+              "distinct_signal_dates": 51,
+              "distinct_months": 40,
+              "top3_months_share_pct": 11.8,
+              "top3_months": [
+                [
+                  "2021-03",
+                  2
+                ],
+                [
+                  "2021-04",
+                  2
+                ],
+                [
+                  "2021-09",
+                  2
+                ]
+              ],
+              "skipped_limit_up": 0,
+              "insufficient_sample": false,
+              "win_rate_pct": 54.9,
+              "win_rate_ci95_range": [
+                41.2,
+                68.1
+              ],
+              "ci_method": "monthly_block_bootstrap",
+              "median_pct": 0.57,
+              "mean_pct": 0.31,
+              "date_equal_mean_pct": 0.31,
+              "p10_pct": -2.37,
+              "worst_pct": -5.19,
+              "best_pct": 7.24,
+              "stop_triggered_count": 0,
+              "stop_triggered_pct": 0.0,
+              "stop_gap_through_count": 0,
+              "limit_down_blocked_trades": 0,
+              "avg_stop_slippage_pct": 0.0,
+              "p95_stop_slippage_pct": 0.0,
+              "worst_stop_slippage_pct": 0.0,
+              "date_range": [
+                "2021-01-29",
+                "2026-11-20"
+              ]
+            },
+            "baseline": {
+              "n": 143,
+              "distinct_signal_dates": 143,
+              "distinct_months": 71,
+              "top3_months_share_pct": 6.3,
+              "top3_months": [
+                [
+                  "2021-08",
+                  3
+                ],
+                [
+                  "2021-12",
+                  3
+                ],
+                [
+                  "2022-03",
+                  3
+                ]
+              ],
+              "skipped_limit_up": 0,
+              "insufficient_sample": false,
+              "win_rate_pct": 46.2,
+              "win_rate_ci95_range": [
+                37.9,
+                54.3
+              ],
+              "ci_method": "monthly_block_bootstrap",
+              "median_pct": -0.36,
+              "mean_pct": 0.1,
+              "date_equal_mean_pct": 0.1,
+              "p10_pct": -2.75,
+              "worst_pct": -9.28,
+              "best_pct": 15.81,
+              "stop_triggered_count": 0,
+              "stop_triggered_pct": 0.0,
+              "stop_gap_through_count": 0,
+              "limit_down_blocked_trades": 0,
+              "avg_stop_slippage_pct": 0.0,
+              "p95_stop_slippage_pct": 0.0,
+              "worst_stop_slippage_pct": 0.0,
+              "date_range": [
+                "2021-01-04",
+                "2026-11-16"
+              ]
+            },
+            "diff": {
+              "win_rate_pp": 8.7,
+              "median_pp": 0.93,
+              "mean_pp": 0.21,
+              "date_equal_mean_pp": 0.21,
+              "p10_pp": 0.38,
+              "worst_pp": 4.09
+            },
+            "statistically_confirmed": false
+          },
+          "15d": {
+            "pattern": {
+              "n": 50,
+              "distinct_signal_dates": 50,
+              "distinct_months": 40,
+              "top3_months_share_pct": 12.0,
+              "top3_months": [
+                [
+                  "2021-03",
+                  2
+                ],
+                [
+                  "2021-04",
+                  2
+                ],
+                [
+                  "2021-09",
+                  2
+                ]
+              ],
+              "skipped_limit_up": 0,
+              "insufficient_sample": false,
+              "win_rate_pct": 50.0,
+              "win_rate_ci95_range": [
+                36.5,
+                64.7
+              ],
+              "ci_method": "monthly_block_bootstrap",
+              "median_pct": -0.0,
+              "mean_pct": -0.03,
+              "date_equal_mean_pct": -0.03,
+              "p10_pct": -4.94,
+              "worst_pct": -7.4,
+              "best_pct": 9.16,
+              "stop_triggered_count": 0,
+              "stop_triggered_pct": 0.0,
+              "stop_gap_through_count": 0,
+              "limit_down_blocked_trades": 0,
+              "avg_stop_slippage_pct": 0.0,
+              "p95_stop_slippage_pct": 0.0,
+              "worst_stop_slippage_pct": 0.0,
+              "date_range": [
+                "2021-01-29",
+                "2026-11-03"
+              ]
+            },
+            "baseline": {
+              "n": 142,
+              "distinct_signal_dates": 142,
+              "distinct_months": 71,
+              "top3_months_share_pct": 6.3,
+              "top3_months": [
+                [
+                  "2021-08",
+                  3
+                ],
+                [
+                  "2021-12",
+                  3
+                ],
+                [
+                  "2022-03",
+                  3
+                ]
+              ],
+              "skipped_limit_up": 0,
+              "insufficient_sample": false,
+              "win_rate_pct": 46.5,
+              "win_rate_ci95_range": [
+                38.0,
+                55.9
+              ],
+              "ci_method": "monthly_block_bootstrap",
+              "median_pct": -0.31,
+              "mean_pct": -0.09,
+              "date_equal_mean_pct": -0.09,
+              "p10_pct": -5.17,
+              "worst_pct": -10.08,
+              "best_pct": 22.75,
+              "stop_triggered_count": 0,
+              "stop_triggered_pct": 0.0,
+              "stop_gap_through_count": 0,
+              "limit_down_blocked_trades": 0,
+              "avg_stop_slippage_pct": 0.0,
+              "p95_stop_slippage_pct": 0.0,
+              "worst_stop_slippage_pct": 0.0,
+              "date_range": [
+                "2021-01-04",
+                "2026-11-02"
+              ]
+            },
+            "diff": {
+              "win_rate_pp": 3.5,
+              "median_pp": 0.31,
+              "mean_pp": 0.06,
+              "date_equal_mean_pp": 0.06,
+              "p10_pp": 0.23,
+              "worst_pp": 2.68
+            },
+            "statistically_confirmed": false
+          }
+        }
+      }
+    }
+  },
+  "study_2_main_fund_flow_top10pct": {
+    "study": "csi300_5d_main_fund_flow_top10pct",
+    "stocks_with_fflow": 66,
+    "data_date_range": [
+      "2026-06-10",
+      "2026-11-27"
+    ],
+    "trading_days_total": 116,
+    "in_sample_available": false,
+    "history_depth_note": "东财日度资金流历史接口（fflow/daykline）最多仅回溯约 116 个交易日（2026-06-10 至 2026-11-27），不具备 2021–2024 样本内对照期，统计功效有限，需谨慎解读。",
+    "params": {
+      "etf_codes": [
+        "510300",
+        "510310",
+        "510050"
+      ],
+      "etf_lookback_days": 60,
+      "etf_surge_percentile": 95.0,
+      "fflow_sum_days": 5,
+      "fflow_top_pct": 0.1,
+      "fflow_min_cross_section": 50,
+      "fflow_surged_pct_chg": 7.0,
+      "late_clv_min": 0.8,
+      "late_pct_chg_min": -2.0,
+      "late_pct_chg_max": 4.0,
+      "late_vol_window": 20,
+      "late_vol_min_ratio": 1.15,
+      "late_vol_max_ratio": 2.2
+    },
+    "oos_confirmed_all": false,
+    "oos_confirmed_not_surged": false,
+    "oos_confirmed": false,
+    "splits": {
+      "out_of_sample": {
+        "window": [
+          "2026-06-10",
+          "2026-11-27"
+        ],
+        "trading_days_evaluated": 116,
+        "horizons": {
+          "5d": {
+            "all_top10pct": {
+              "pattern": {
+                "n": 215,
+                "distinct_signal_dates": 97,
+                "distinct_months": 6,
+                "top3_months_share_pct": 58.1,
+                "top3_months": [
+                  [
+                    "2026-09",
+                    45
+                  ],
+                  [
+                    "2026-07",
+                    40
+                  ],
+                  [
+                    "2026-08",
+                    40
+                  ]
+                ],
+                "skipped_limit_up": 0,
+                "insufficient_sample": false,
+                "win_rate_pct": 46.5,
+                "win_rate_ci95_range": [
+                  40.5,
+                  52.5
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.47,
+                "mean_pct": -0.44,
+                "date_equal_mean_pct": -0.81,
+                "p10_pct": -7.11,
+                "worst_pct": -20.04,
+                "best_pct": 35.0,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2026-06-10",
+                  "2026-11-20"
+                ]
+              },
+              "baseline": {
+                "n": 731,
+                "distinct_signal_dates": 12,
+                "distinct_months": 6,
+                "top3_months_share_pct": 54.2,
+                "top3_months": [
+                  [
+                    "2026-06",
+                    132
+                  ],
+                  [
+                    "2026-07",
+                    132
+                  ],
+                  [
+                    "2026-08",
+                    132
+                  ]
+                ],
+                "skipped_limit_up": 0,
+                "insufficient_sample": false,
+                "win_rate_pct": 42.0,
+                "win_rate_ci95_range": [
+                  29.7,
+                  50.8
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.72,
+                "mean_pct": -0.94,
+                "date_equal_mean_pct": -0.09,
+                "p10_pct": -7.31,
+                "worst_pct": -32.7,
+                "best_pct": 35.0,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2026-06-10",
+                  "2026-11-20"
+                ]
+              },
+              "diff": {
+                "win_rate_pp": 4.5,
+                "median_pp": 0.25,
+                "mean_pp": 0.5,
+                "date_equal_mean_pp": -0.72,
+                "p10_pp": 0.2,
+                "worst_pp": 12.66
+              },
+              "statistically_confirmed": false
+            },
+            "surged_ge_7pct": {
+              "pattern": {
+                "n": 14,
+                "distinct_signal_dates": 12,
+                "distinct_months": 6,
+                "top3_months_share_pct": 78.6,
+                "top3_months": [
+                  [
+                    "2026-06",
+                    6
+                  ],
+                  [
+                    "2026-08",
+                    3
+                  ],
+                  [
+                    "2026-11",
+                    2
+                  ]
+                ],
+                "skipped_limit_up": 0,
+                "insufficient_sample": false,
+                "win_rate_pct": 57.1,
+                "win_rate_ci95_range": [
+                  42.9,
+                  77.8
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": 0.66,
+                "mean_pct": 1.55,
+                "date_equal_mean_pct": 0.02,
+                "p10_pct": -13.53,
+                "worst_pct": -20.04,
+                "best_pct": 34.95,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2026-06-12",
+                  "2026-11-11"
+                ]
+              },
+              "baseline": {
+                "n": 731,
+                "distinct_signal_dates": 12,
+                "distinct_months": 6,
+                "top3_months_share_pct": 54.2,
+                "top3_months": [
+                  [
+                    "2026-06",
+                    132
+                  ],
+                  [
+                    "2026-07",
+                    132
+                  ],
+                  [
+                    "2026-08",
+                    132
+                  ]
+                ],
+                "skipped_limit_up": 0,
+                "insufficient_sample": false,
+                "win_rate_pct": 42.0,
+                "win_rate_ci95_range": [
+                  29.7,
+                  50.8
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.72,
+                "mean_pct": -0.94,
+                "date_equal_mean_pct": -0.09,
+                "p10_pct": -7.31,
+                "worst_pct": -32.7,
+                "best_pct": 35.0,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2026-06-10",
+                  "2026-11-20"
+                ]
+              },
+              "diff": {
+                "win_rate_pp": 15.1,
+                "median_pp": 1.38,
+                "mean_pp": 2.49,
+                "date_equal_mean_pp": 0.11,
+                "p10_pp": -6.22,
+                "worst_pp": 12.66
+              },
+              "statistically_confirmed": false
+            },
+            "not_surged_lt_7pct": {
+              "pattern": {
+                "n": 201,
+                "distinct_signal_dates": 93,
+                "distinct_months": 6,
+                "top3_months_share_pct": 59.7,
+                "top3_months": [
+                  [
+                    "2026-09",
+                    44
+                  ],
+                  [
+                    "2026-07",
+                    39
+                  ],
+                  [
+                    "2026-08",
+                    37
+                  ]
+                ],
+                "skipped_limit_up": 0,
+                "insufficient_sample": false,
+                "win_rate_pct": 45.8,
+                "win_rate_ci95_range": [
+                  40.2,
+                  51.9
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.49,
+                "mean_pct": -0.58,
+                "date_equal_mean_pct": -0.79,
+                "p10_pct": -6.66,
+                "worst_pct": -17.82,
+                "best_pct": 35.0,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2026-06-10",
+                  "2026-11-20"
+                ]
+              },
+              "baseline": {
+                "n": 731,
+                "distinct_signal_dates": 12,
+                "distinct_months": 6,
+                "top3_months_share_pct": 54.2,
+                "top3_months": [
+                  [
+                    "2026-06",
+                    132
+                  ],
+                  [
+                    "2026-07",
+                    132
+                  ],
+                  [
+                    "2026-08",
+                    132
+                  ]
+                ],
+                "skipped_limit_up": 0,
+                "insufficient_sample": false,
+                "win_rate_pct": 42.0,
+                "win_rate_ci95_range": [
+                  29.7,
+                  50.8
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.72,
+                "mean_pct": -0.94,
+                "date_equal_mean_pct": -0.09,
+                "p10_pct": -7.31,
+                "worst_pct": -32.7,
+                "best_pct": 35.0,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2026-06-10",
+                  "2026-11-20"
+                ]
+              },
+              "diff": {
+                "win_rate_pp": 3.8,
+                "median_pp": 0.23,
+                "mean_pp": 0.36,
+                "date_equal_mean_pp": -0.7,
+                "p10_pp": 0.65,
+                "worst_pp": 14.88
+              },
+              "statistically_confirmed": false
+            }
+          },
+          "15d": {
+            "all_top10pct": {
+              "pattern": {
+                "n": 198,
+                "distinct_signal_dates": 90,
+                "distinct_months": 6,
+                "top3_months_share_pct": 63.1,
+                "top3_months": [
+                  [
+                    "2026-09",
+                    45
+                  ],
+                  [
+                    "2026-07",
+                    40
+                  ],
+                  [
+                    "2026-08",
+                    40
+                  ]
+                ],
+                "skipped_limit_up": 0,
+                "insufficient_sample": false,
+                "win_rate_pct": 38.9,
+                "win_rate_ci95_range": [
+                  30.7,
+                  46.3
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -1.36,
+                "mean_pct": -2.24,
+                "date_equal_mean_pct": -2.95,
+                "p10_pct": -12.12,
+                "worst_pct": -36.53,
+                "best_pct": 26.79,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2026-06-10",
+                  "2026-11-06"
+                ]
+              },
+              "baseline": {
+                "n": 665,
+                "distinct_signal_dates": 11,
+                "distinct_months": 6,
+                "top3_months_share_pct": 59.5,
+                "top3_months": [
+                  [
+                    "2026-06",
+                    132
+                  ],
+                  [
+                    "2026-07",
+                    132
+                  ],
+                  [
+                    "2026-08",
+                    132
+                  ]
+                ],
+                "skipped_limit_up": 0,
+                "insufficient_sample": false,
+                "win_rate_pct": 40.6,
+                "win_rate_ci95_range": [
+                  32.3,
+                  48.7
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -1.17,
+                "mean_pct": -1.84,
+                "date_equal_mean_pct": -1.69,
+                "p10_pct": -11.78,
+                "worst_pct": -47.5,
+                "best_pct": 40.53,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2026-06-10",
+                  "2026-11-06"
+                ]
+              },
+              "diff": {
+                "win_rate_pp": -1.7,
+                "median_pp": -0.19,
+                "mean_pp": -0.4,
+                "date_equal_mean_pp": -1.26,
+                "p10_pp": -0.34,
+                "worst_pp": 10.97
+              },
+              "statistically_confirmed": false
+            },
+            "surged_ge_7pct": {
+              "pattern": {
+                "n": 13,
+                "distinct_signal_dates": 11,
+                "distinct_months": 6,
+                "top3_months_share_pct": 76.9,
+                "top3_months": [
+                  [
+                    "2026-06",
+                    6
+                  ],
+                  [
+                    "2026-08",
+                    3
+                  ],
+                  [
+                    "2026-07",
+                    1
+                  ]
+                ],
+                "skipped_limit_up": 0,
+                "insufficient_sample": false,
+                "win_rate_pct": 30.8,
+                "win_rate_ci95_range": [
+                  12.5,
+                  50.0
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -5.94,
+                "mean_pct": -5.81,
+                "date_equal_mean_pct": -5.87,
+                "p10_pct": -18.13,
+                "worst_pct": -26.87,
+                "best_pct": 20.79,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2026-06-12",
+                  "2026-11-04"
+                ]
+              },
+              "baseline": {
+                "n": 665,
+                "distinct_signal_dates": 11,
+                "distinct_months": 6,
+                "top3_months_share_pct": 59.5,
+                "top3_months": [
+                  [
+                    "2026-06",
+                    132
+                  ],
+                  [
+                    "2026-07",
+                    132
+                  ],
+                  [
+                    "2026-08",
+                    132
+                  ]
+                ],
+                "skipped_limit_up": 0,
+                "insufficient_sample": false,
+                "win_rate_pct": 40.6,
+                "win_rate_ci95_range": [
+                  32.3,
+                  48.7
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -1.17,
+                "mean_pct": -1.84,
+                "date_equal_mean_pct": -1.69,
+                "p10_pct": -11.78,
+                "worst_pct": -47.5,
+                "best_pct": 40.53,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2026-06-10",
+                  "2026-11-06"
+                ]
+              },
+              "diff": {
+                "win_rate_pp": -9.8,
+                "median_pp": -4.77,
+                "mean_pp": -3.97,
+                "date_equal_mean_pp": -4.18,
+                "p10_pp": -6.35,
+                "worst_pp": 20.63
+              },
+              "statistically_confirmed": false
+            },
+            "not_surged_lt_7pct": {
+              "pattern": {
+                "n": 185,
+                "distinct_signal_dates": 86,
+                "distinct_months": 6,
+                "top3_months_share_pct": 64.9,
+                "top3_months": [
+                  [
+                    "2026-09",
+                    44
+                  ],
+                  [
+                    "2026-07",
+                    39
+                  ],
+                  [
+                    "2026-08",
+                    37
+                  ]
+                ],
+                "skipped_limit_up": 0,
+                "insufficient_sample": false,
+                "win_rate_pct": 39.5,
+                "win_rate_ci95_range": [
+                  30.0,
+                  48.2
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -1.26,
+                "mean_pct": -1.99,
+                "date_equal_mean_pct": -2.53,
+                "p10_pct": -11.72,
+                "worst_pct": -36.53,
+                "best_pct": 26.79,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2026-06-10",
+                  "2026-11-06"
+                ]
+              },
+              "baseline": {
+                "n": 665,
+                "distinct_signal_dates": 11,
+                "distinct_months": 6,
+                "top3_months_share_pct": 59.5,
+                "top3_months": [
+                  [
+                    "2026-06",
+                    132
+                  ],
+                  [
+                    "2026-07",
+                    132
+                  ],
+                  [
+                    "2026-08",
+                    132
+                  ]
+                ],
+                "skipped_limit_up": 0,
+                "insufficient_sample": false,
+                "win_rate_pct": 40.6,
+                "win_rate_ci95_range": [
+                  32.3,
+                  48.7
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -1.17,
+                "mean_pct": -1.84,
+                "date_equal_mean_pct": -1.69,
+                "p10_pct": -11.78,
+                "worst_pct": -47.5,
+                "best_pct": 40.53,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2026-06-10",
+                  "2026-11-06"
+                ]
+              },
+              "diff": {
+                "win_rate_pp": -1.1,
+                "median_pp": -0.09,
+                "mean_pp": -0.15,
+                "date_equal_mean_pp": -0.84,
+                "p10_pp": 0.06,
+                "worst_pp": 10.97
+              },
+              "statistically_confirmed": false
+            }
+          }
+        }
+      }
+    }
+  },
+  "study_3_daily_late_session_proxy": {
+    "study": "daily_late_session_proxy",
+    "label": "尾盘温和买盘日线代理（收盘位于日内上沿20% + 涨幅-2%~+4% + 温和放量1.15~2.2x）",
+    "price_adjustment": "hfq",
+    "stock_count": 300,
+    "params": {
+      "etf_codes": [
+        "510300",
+        "510310",
+        "510050"
+      ],
+      "etf_lookback_days": 60,
+      "etf_surge_percentile": 95.0,
+      "fflow_sum_days": 5,
+      "fflow_top_pct": 0.1,
+      "fflow_min_cross_section": 50,
+      "fflow_surged_pct_chg": 7.0,
+      "late_clv_min": 0.8,
+      "late_pct_chg_min": -2.0,
+      "late_pct_chg_max": 4.0,
+      "late_vol_window": 20,
+      "late_vol_min_ratio": 1.15,
+      "late_vol_max_ratio": 2.2
+    },
+    "oos_confirmed_5d": false,
+    "oos_confirmed_15d": false,
+    "oos_confirmed": false,
+    "splits": {
+      "in_sample": {
+        "window": [
+          "2021-01-01",
+          "2024-12-31"
+        ],
+        "stock_count": 300,
+        "horizons": {
+          "5d": {
+            "hold": {
+              "pattern": {
+                "n": 7451,
+                "distinct_signal_dates": 833,
+                "distinct_months": 48,
+                "top3_months_share_pct": 11.2,
+                "top3_months": [
+                  [
+                    "2023-12",
+                    302
+                  ],
+                  [
+                    "2024-01",
+                    274
+                  ],
+                  [
+                    "2024-07",
+                    259
+                  ]
+                ],
+                "skipped_limit_up": 0,
+                "insufficient_sample": false,
+                "win_rate_pct": 47.8,
+                "win_rate_ci95_range": [
+                  43.4,
+                  52.4
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.2,
+                "mean_pct": 0.31,
+                "date_equal_mean_pct": -0.08,
+                "p10_pct": -5.44,
+                "worst_pct": -34.53,
+                "best_pct": 86.02,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2021-01-05",
+                  "2024-12-30"
+                ]
+              },
+              "baseline": {
+                "n": 27159,
+                "distinct_signal_dates": 816,
+                "distinct_months": 48,
+                "top3_months_share_pct": 9.1,
+                "top3_months": [
+                  [
+                    "2022-12",
+                    830
+                  ],
+                  [
+                    "2023-03",
+                    824
+                  ],
+                  [
+                    "2023-07",
+                    821
+                  ]
+                ],
+                "skipped_limit_up": 4,
+                "insufficient_sample": false,
+                "win_rate_pct": 45.5,
+                "win_rate_ci95_range": [
+                  41.8,
+                  49.3
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.4,
+                "mean_pct": 0.06,
+                "date_equal_mean_pct": 0.03,
+                "p10_pct": -5.97,
+                "worst_pct": -35.14,
+                "best_pct": 99.78,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2021-01-04",
+                  "2024-12-31"
+                ]
+              },
+              "diff": {
+                "win_rate_pp": 2.3,
+                "median_pp": 0.2,
+                "mean_pp": 0.25,
+                "date_equal_mean_pp": -0.11,
+                "p10_pp": 0.53,
+                "worst_pp": 0.61
+              },
+              "statistically_confirmed": false
+            },
+            "stop_loss": {
+              "pattern": {
+                "n": 7451,
+                "distinct_signal_dates": 833,
+                "distinct_months": 48,
+                "top3_months_share_pct": 11.2,
+                "top3_months": [
+                  [
+                    "2023-12",
+                    302
+                  ],
+                  [
+                    "2024-01",
+                    274
+                  ],
+                  [
+                    "2024-07",
+                    259
+                  ]
+                ],
+                "skipped_limit_up": 0,
+                "insufficient_sample": false,
+                "win_rate_pct": 47.3,
+                "win_rate_ci95_range": [
+                  43.0,
+                  52.0
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.2,
+                "mean_pct": 0.25,
+                "date_equal_mean_pct": -0.13,
+                "p10_pct": -6.23,
+                "worst_pct": -24.75,
+                "best_pct": 86.02,
+                "stop_triggered_count": 606,
+                "stop_triggered_pct": 8.1,
+                "stop_gap_through_count": 41,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": -0.12,
+                "p95_stop_slippage_pct": -0.28,
+                "worst_stop_slippage_pct": -17.99,
+                "date_range": [
+                  "2021-01-05",
+                  "2024-12-30"
+                ]
+              },
+              "baseline": {
+                "n": 27159,
+                "distinct_signal_dates": 816,
+                "distinct_months": 48,
+                "top3_months_share_pct": 9.1,
+                "top3_months": [
+                  [
+                    "2022-12",
+                    830
+                  ],
+                  [
+                    "2023-03",
+                    824
+                  ],
+                  [
+                    "2023-07",
+                    821
+                  ]
+                ],
+                "skipped_limit_up": 4,
+                "insufficient_sample": false,
+                "win_rate_pct": 44.9,
+                "win_rate_ci95_range": [
+                  41.1,
+                  48.7
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.46,
+                "mean_pct": -0.02,
+                "date_equal_mean_pct": 0.03,
+                "p10_pct": -8.2,
+                "worst_pct": -23.14,
+                "best_pct": 99.78,
+                "stop_triggered_count": 2825,
+                "stop_triggered_pct": 10.4,
+                "stop_gap_through_count": 284,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": -0.12,
+                "p95_stop_slippage_pct": -0.69,
+                "worst_stop_slippage_pct": -16.23,
+                "date_range": [
+                  "2021-01-04",
+                  "2024-12-31"
+                ]
+              },
+              "diff": {
+                "win_rate_pp": 2.4,
+                "median_pp": 0.26,
+                "mean_pp": 0.27,
+                "date_equal_mean_pp": -0.16,
+                "p10_pp": 1.97,
+                "worst_pp": -1.61
+              },
+              "statistically_confirmed": false
+            }
+          },
+          "15d": {
+            "hold": {
+              "pattern": {
+                "n": 7451,
+                "distinct_signal_dates": 833,
+                "distinct_months": 48,
+                "top3_months_share_pct": 11.2,
+                "top3_months": [
+                  [
+                    "2023-12",
+                    302
+                  ],
+                  [
+                    "2024-01",
+                    274
+                  ],
+                  [
+                    "2024-07",
+                    259
+                  ]
+                ],
+                "skipped_limit_up": 0,
+                "insufficient_sample": false,
+                "win_rate_pct": 49.3,
+                "win_rate_ci95_range": [
+                  44.4,
+                  54.9
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.09,
+                "mean_pct": 0.72,
+                "date_equal_mean_pct": 0.18,
+                "p10_pct": -8.9,
+                "worst_pct": -39.2,
+                "best_pct": 398.16,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2021-01-05",
+                  "2024-12-30"
+                ]
+              },
+              "baseline": {
+                "n": 27159,
+                "distinct_signal_dates": 816,
+                "distinct_months": 48,
+                "top3_months_share_pct": 9.1,
+                "top3_months": [
+                  [
+                    "2022-12",
+                    830
+                  ],
+                  [
+                    "2023-03",
+                    824
+                  ],
+                  [
+                    "2023-07",
+                    821
+                  ]
+                ],
+                "skipped_limit_up": 4,
+                "insufficient_sample": false,
+                "win_rate_pct": 46.4,
+                "win_rate_ci95_range": [
+                  42.1,
+                  50.7
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.57,
+                "mean_pct": 0.43,
+                "date_equal_mean_pct": 0.49,
+                "p10_pct": -9.62,
+                "worst_pct": -38.27,
+                "best_pct": 326.13,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2021-01-04",
+                  "2024-12-31"
+                ]
+              },
+              "diff": {
+                "win_rate_pp": 2.9,
+                "median_pp": 0.48,
+                "mean_pp": 0.29,
+                "date_equal_mean_pp": -0.31,
+                "p10_pp": 0.72,
+                "worst_pp": -0.93
+              },
+              "statistically_confirmed": false
+            },
+            "stop_loss": {
+              "pattern": {
+                "n": 7451,
+                "distinct_signal_dates": 833,
+                "distinct_months": 48,
+                "top3_months_share_pct": 11.2,
+                "top3_months": [
+                  [
+                    "2023-12",
+                    302
+                  ],
+                  [
+                    "2024-01",
+                    274
+                  ],
+                  [
+                    "2024-07",
+                    259
+                  ]
+                ],
+                "skipped_limit_up": 0,
+                "insufficient_sample": false,
+                "win_rate_pct": 46.5,
+                "win_rate_ci95_range": [
+                  41.6,
+                  51.7
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.58,
+                "mean_pct": 0.53,
+                "date_equal_mean_pct": 0.1,
+                "p10_pct": -8.2,
+                "worst_pct": -24.75,
+                "best_pct": 398.16,
+                "stop_triggered_count": 1773,
+                "stop_triggered_pct": 23.8,
+                "stop_gap_through_count": 121,
+                "limit_down_blocked_trades": 1,
+                "avg_stop_slippage_pct": -0.09,
+                "p95_stop_slippage_pct": -0.24,
+                "worst_stop_slippage_pct": -17.99,
+                "date_range": [
+                  "2021-01-05",
+                  "2024-12-30"
+                ]
+              },
+              "baseline": {
+                "n": 27159,
+                "distinct_signal_dates": 816,
+                "distinct_months": 48,
+                "top3_months_share_pct": 9.1,
+                "top3_months": [
+                  [
+                    "2022-12",
+                    830
+                  ],
+                  [
+                    "2023-03",
+                    824
+                  ],
+                  [
+                    "2023-07",
+                    821
+                  ]
+                ],
+                "skipped_limit_up": 4,
+                "insufficient_sample": false,
+                "win_rate_pct": 42.9,
+                "win_rate_ci95_range": [
+                  38.6,
+                  47.3
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -1.21,
+                "mean_pct": 0.15,
+                "date_equal_mean_pct": 0.16,
+                "p10_pct": -8.2,
+                "worst_pct": -23.14,
+                "best_pct": 326.13,
+                "stop_triggered_count": 7516,
+                "stop_triggered_pct": 27.7,
+                "stop_gap_through_count": 601,
+                "limit_down_blocked_trades": 2,
+                "avg_stop_slippage_pct": -0.09,
+                "p95_stop_slippage_pct": -0.41,
+                "worst_stop_slippage_pct": -16.23,
+                "date_range": [
+                  "2021-01-04",
+                  "2024-12-31"
+                ]
+              },
+              "diff": {
+                "win_rate_pp": 3.6,
+                "median_pp": 0.63,
+                "mean_pp": 0.38,
+                "date_equal_mean_pp": -0.06,
+                "p10_pp": 0.0,
+                "worst_pp": -1.61
+              },
+              "statistically_confirmed": false
+            }
+          }
+        }
+      },
+      "out_of_sample": {
+        "window": [
+          "2025-01-01",
+          "2026-12-31"
+        ],
+        "stock_count": 300,
+        "horizons": {
+          "5d": {
+            "hold": {
+              "pattern": {
+                "n": 4111,
+                "distinct_signal_dates": 419,
+                "distinct_months": 23,
+                "top3_months_share_pct": 19.7,
+                "top3_months": [
+                  [
+                    "2026-01",
+                    273
+                  ],
+                  [
+                    "2026-10",
+                    273
+                  ],
+                  [
+                    "2025-06",
+                    264
+                  ]
+                ],
+                "skipped_limit_up": 1,
+                "insufficient_sample": false,
+                "win_rate_pct": 45.6,
+                "win_rate_ci95_range": [
+                  41.7,
+                  49.2
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.34,
+                "mean_pct": -0.06,
+                "date_equal_mean_pct": -0.04,
+                "p10_pct": -4.78,
+                "worst_pct": -26.34,
+                "best_pct": 67.31,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2025-01-06",
+                  "2026-11-20"
+                ]
+              },
+              "baseline": {
+                "n": 13725,
+                "distinct_signal_dates": 291,
+                "distinct_months": 23,
+                "top3_months_share_pct": 19.4,
+                "top3_months": [
+                  [
+                    "2026-07",
+                    889
+                  ],
+                  [
+                    "2025-08",
+                    887
+                  ],
+                  [
+                    "2025-12",
+                    887
+                  ]
+                ],
+                "skipped_limit_up": 3,
+                "insufficient_sample": false,
+                "win_rate_pct": 48.8,
+                "win_rate_ci95_range": [
+                  44.0,
+                  53.7
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.1,
+                "mean_pct": 0.25,
+                "date_equal_mean_pct": -0.21,
+                "p10_pct": -5.53,
+                "worst_pct": -32.08,
+                "best_pct": 101.82,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2025-01-02",
+                  "2026-11-19"
+                ]
+              },
+              "diff": {
+                "win_rate_pp": -3.2,
+                "median_pp": -0.24,
+                "mean_pp": -0.31,
+                "date_equal_mean_pp": 0.17,
+                "p10_pp": 0.75,
+                "worst_pp": 5.74
+              },
+              "statistically_confirmed": false
+            },
+            "stop_loss": {
+              "pattern": {
+                "n": 4111,
+                "distinct_signal_dates": 419,
+                "distinct_months": 23,
+                "top3_months_share_pct": 19.7,
+                "top3_months": [
+                  [
+                    "2026-01",
+                    273
+                  ],
+                  [
+                    "2026-10",
+                    273
+                  ],
+                  [
+                    "2025-06",
+                    264
+                  ]
+                ],
+                "skipped_limit_up": 1,
+                "insufficient_sample": false,
+                "win_rate_pct": 45.3,
+                "win_rate_ci95_range": [
+                  41.5,
+                  48.8
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.38,
+                "mean_pct": -0.04,
+                "date_equal_mean_pct": -0.09,
+                "p10_pct": -5.12,
+                "worst_pct": -16.84,
+                "best_pct": 67.31,
+                "stop_triggered_count": 264,
+                "stop_triggered_pct": 6.4,
+                "stop_gap_through_count": 43,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": -0.26,
+                "p95_stop_slippage_pct": -1.75,
+                "worst_stop_slippage_pct": -9.39,
+                "date_range": [
+                  "2025-01-06",
+                  "2026-11-20"
+                ]
+              },
+              "baseline": {
+                "n": 13725,
+                "distinct_signal_dates": 291,
+                "distinct_months": 23,
+                "top3_months_share_pct": 19.4,
+                "top3_months": [
+                  [
+                    "2026-07",
+                    889
+                  ],
+                  [
+                    "2025-08",
+                    887
+                  ],
+                  [
+                    "2025-12",
+                    887
+                  ]
+                ],
+                "skipped_limit_up": 3,
+                "insufficient_sample": false,
+                "win_rate_pct": 48.1,
+                "win_rate_ci95_range": [
+                  43.4,
+                  53.0
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.2,
+                "mean_pct": 0.21,
+                "date_equal_mean_pct": -0.48,
+                "p10_pct": -6.61,
+                "worst_pct": -23.31,
+                "best_pct": 101.82,
+                "stop_triggered_count": 1245,
+                "stop_triggered_pct": 9.1,
+                "stop_gap_through_count": 210,
+                "limit_down_blocked_trades": 1,
+                "avg_stop_slippage_pct": -0.29,
+                "p95_stop_slippage_pct": -1.95,
+                "worst_stop_slippage_pct": -16.42,
+                "date_range": [
+                  "2025-01-02",
+                  "2026-11-19"
+                ]
+              },
+              "diff": {
+                "win_rate_pp": -2.8,
+                "median_pp": -0.18,
+                "mean_pp": -0.25,
+                "date_equal_mean_pp": 0.39,
+                "p10_pp": 1.49,
+                "worst_pp": 6.47
+              },
+              "statistically_confirmed": false
+            }
+          },
+          "15d": {
+            "hold": {
+              "pattern": {
+                "n": 4045,
+                "distinct_signal_dates": 410,
+                "distinct_months": 23,
+                "top3_months_share_pct": 20.0,
+                "top3_months": [
+                  [
+                    "2026-01",
+                    273
+                  ],
+                  [
+                    "2026-10",
+                    273
+                  ],
+                  [
+                    "2025-06",
+                    264
+                  ]
+                ],
+                "skipped_limit_up": 1,
+                "insufficient_sample": false,
+                "win_rate_pct": 48.3,
+                "win_rate_ci95_range": [
+                  42.5,
+                  54.0
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.2,
+                "mean_pct": 0.33,
+                "date_equal_mean_pct": 0.77,
+                "p10_pct": -7.61,
+                "worst_pct": -42.44,
+                "best_pct": 176.53,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2025-01-06",
+                  "2026-11-06"
+                ]
+              },
+              "baseline": {
+                "n": 13425,
+                "distinct_signal_dates": 283,
+                "distinct_months": 23,
+                "top3_months_share_pct": 19.8,
+                "top3_months": [
+                  [
+                    "2026-07",
+                    889
+                  ],
+                  [
+                    "2025-08",
+                    887
+                  ],
+                  [
+                    "2025-12",
+                    887
+                  ]
+                ],
+                "skipped_limit_up": 3,
+                "insufficient_sample": false,
+                "win_rate_pct": 49.2,
+                "win_rate_ci95_range": [
+                  43.1,
+                  55.4
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.1,
+                "mean_pct": 0.79,
+                "date_equal_mean_pct": -0.21,
+                "p10_pct": -8.73,
+                "worst_pct": -43.46,
+                "best_pct": 211.67,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2025-01-02",
+                  "2026-11-05"
+                ]
+              },
+              "diff": {
+                "win_rate_pp": -0.9,
+                "median_pp": -0.1,
+                "mean_pp": -0.46,
+                "date_equal_mean_pp": 0.98,
+                "p10_pp": 1.12,
+                "worst_pp": 1.02
+              },
+              "statistically_confirmed": false
+            },
+            "stop_loss": {
+              "pattern": {
+                "n": 4045,
+                "distinct_signal_dates": 410,
+                "distinct_months": 23,
+                "top3_months_share_pct": 20.0,
+                "top3_months": [
+                  [
+                    "2026-01",
+                    273
+                  ],
+                  [
+                    "2026-10",
+                    273
+                  ],
+                  [
+                    "2025-06",
+                    264
+                  ]
+                ],
+                "skipped_limit_up": 1,
+                "insufficient_sample": false,
+                "win_rate_pct": 46.7,
+                "win_rate_ci95_range": [
+                  40.7,
+                  52.8
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.44,
+                "mean_pct": 0.38,
+                "date_equal_mean_pct": 0.63,
+                "p10_pct": -8.2,
+                "worst_pct": -16.84,
+                "best_pct": 176.53,
+                "stop_triggered_count": 678,
+                "stop_triggered_pct": 16.8,
+                "stop_gap_through_count": 99,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": -0.19,
+                "p95_stop_slippage_pct": -1.28,
+                "worst_stop_slippage_pct": -9.39,
+                "date_range": [
+                  "2025-01-06",
+                  "2026-11-06"
+                ]
+              },
+              "baseline": {
+                "n": 13425,
+                "distinct_signal_dates": 283,
+                "distinct_months": 23,
+                "top3_months_share_pct": 19.8,
+                "top3_months": [
+                  [
+                    "2026-07",
+                    889
+                  ],
+                  [
+                    "2025-08",
+                    887
+                  ],
+                  [
+                    "2025-12",
+                    887
+                  ]
+                ],
+                "skipped_limit_up": 3,
+                "insufficient_sample": false,
+                "win_rate_pct": 46.5,
+                "win_rate_ci95_range": [
+                  40.3,
+                  52.8
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.53,
+                "mean_pct": 0.64,
+                "date_equal_mean_pct": -0.31,
+                "p10_pct": -8.2,
+                "worst_pct": -23.31,
+                "best_pct": 211.67,
+                "stop_triggered_count": 2912,
+                "stop_triggered_pct": 21.7,
+                "stop_gap_through_count": 462,
+                "limit_down_blocked_trades": 1,
+                "avg_stop_slippage_pct": -0.28,
+                "p95_stop_slippage_pct": -1.98,
+                "worst_stop_slippage_pct": -16.42,
+                "date_range": [
+                  "2025-01-02",
+                  "2026-11-05"
+                ]
+              },
+              "diff": {
+                "win_rate_pp": 0.2,
+                "median_pp": 0.09,
+                "mean_pp": -0.26,
+                "date_equal_mean_pp": 0.94,
+                "p10_pp": 0.0,
+                "worst_pp": 6.47
+              },
+              "statistically_confirmed": false
+            }
+          }
+        }
+      },
+      "full": {
+        "window": [
+          "2021-01-01",
+          "2026-12-31"
+        ],
+        "stock_count": 300,
+        "horizons": {
+          "5d": {
+            "hold": {
+              "pattern": {
+                "n": 11558,
+                "distinct_signal_dates": 1252,
+                "distinct_months": 71,
+                "top3_months_share_pct": 7.3,
+                "top3_months": [
+                  [
+                    "2023-12",
+                    302
+                  ],
+                  [
+                    "2024-01",
+                    274
+                  ],
+                  [
+                    "2026-01",
+                    273
+                  ]
+                ],
+                "skipped_limit_up": 1,
+                "insufficient_sample": false,
+                "win_rate_pct": 47.0,
+                "win_rate_ci95_range": [
+                  43.7,
+                  50.4
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.22,
+                "mean_pct": 0.18,
+                "date_equal_mean_pct": -0.07,
+                "p10_pct": -5.21,
+                "worst_pct": -34.53,
+                "best_pct": 86.02,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2021-01-05",
+                  "2026-11-20"
+                ]
+              },
+              "baseline": {
+                "n": 40857,
+                "distinct_signal_dates": 1272,
+                "distinct_months": 71,
+                "top3_months_share_pct": 6.1,
+                "top3_months": [
+                  [
+                    "2022-12",
+                    830
+                  ],
+                  [
+                    "2023-03",
+                    824
+                  ],
+                  [
+                    "2023-07",
+                    821
+                  ]
+                ],
+                "skipped_limit_up": 5,
+                "insufficient_sample": false,
+                "win_rate_pct": 46.2,
+                "win_rate_ci95_range": [
+                  43.6,
+                  49.0
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.32,
+                "mean_pct": 0.1,
+                "date_equal_mean_pct": 0.14,
+                "p10_pct": -5.83,
+                "worst_pct": -35.14,
+                "best_pct": 99.78,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2021-01-04",
+                  "2026-11-20"
+                ]
+              },
+              "diff": {
+                "win_rate_pp": 0.8,
+                "median_pp": 0.1,
+                "mean_pp": 0.08,
+                "date_equal_mean_pp": -0.21,
+                "p10_pp": 0.62,
+                "worst_pp": 0.61
+              },
+              "statistically_confirmed": false
+            },
+            "stop_loss": {
+              "pattern": {
+                "n": 11558,
+                "distinct_signal_dates": 1252,
+                "distinct_months": 71,
+                "top3_months_share_pct": 7.3,
+                "top3_months": [
+                  [
+                    "2023-12",
+                    302
+                  ],
+                  [
+                    "2024-01",
+                    274
+                  ],
+                  [
+                    "2026-01",
+                    273
+                  ]
+                ],
+                "skipped_limit_up": 1,
+                "insufficient_sample": false,
+                "win_rate_pct": 46.6,
+                "win_rate_ci95_range": [
+                  43.3,
+                  50.0
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.28,
+                "mean_pct": 0.15,
+                "date_equal_mean_pct": -0.12,
+                "p10_pct": -5.82,
+                "worst_pct": -24.75,
+                "best_pct": 86.02,
+                "stop_triggered_count": 870,
+                "stop_triggered_pct": 7.5,
+                "stop_gap_through_count": 84,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": -0.16,
+                "p95_stop_slippage_pct": -0.83,
+                "worst_stop_slippage_pct": -17.99,
+                "date_range": [
+                  "2021-01-05",
+                  "2026-11-20"
+                ]
+              },
+              "baseline": {
+                "n": 40857,
+                "distinct_signal_dates": 1272,
+                "distinct_months": 71,
+                "top3_months_share_pct": 6.1,
+                "top3_months": [
+                  [
+                    "2022-12",
+                    830
+                  ],
+                  [
+                    "2023-03",
+                    824
+                  ],
+                  [
+                    "2023-07",
+                    821
+                  ]
+                ],
+                "skipped_limit_up": 5,
+                "insufficient_sample": false,
+                "win_rate_pct": 45.6,
+                "win_rate_ci95_range": [
+                  43.0,
+                  48.5
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.38,
+                "mean_pct": 0.05,
+                "date_equal_mean_pct": 0.13,
+                "p10_pct": -7.45,
+                "worst_pct": -24.94,
+                "best_pct": 99.78,
+                "stop_triggered_count": 3996,
+                "stop_triggered_pct": 9.8,
+                "stop_gap_through_count": 509,
+                "limit_down_blocked_trades": 1,
+                "avg_stop_slippage_pct": -0.21,
+                "p95_stop_slippage_pct": -1.3,
+                "worst_stop_slippage_pct": -18.2,
+                "date_range": [
+                  "2021-01-04",
+                  "2026-11-20"
+                ]
+              },
+              "diff": {
+                "win_rate_pp": 1.0,
+                "median_pp": 0.1,
+                "mean_pp": 0.1,
+                "date_equal_mean_pp": -0.25,
+                "p10_pp": 1.63,
+                "worst_pp": 0.19
+              },
+              "statistically_confirmed": false
+            }
+          },
+          "15d": {
+            "hold": {
+              "pattern": {
+                "n": 11492,
+                "distinct_signal_dates": 1243,
+                "distinct_months": 71,
+                "top3_months_share_pct": 7.4,
+                "top3_months": [
+                  [
+                    "2023-12",
+                    302
+                  ],
+                  [
+                    "2024-01",
+                    274
+                  ],
+                  [
+                    "2026-01",
+                    273
+                  ]
+                ],
+                "skipped_limit_up": 1,
+                "insufficient_sample": false,
+                "win_rate_pct": 48.9,
+                "win_rate_ci95_range": [
+                  44.9,
+                  53.1
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.16,
+                "mean_pct": 0.58,
+                "date_equal_mean_pct": 0.37,
+                "p10_pct": -8.53,
+                "worst_pct": -42.44,
+                "best_pct": 398.16,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2021-01-05",
+                  "2026-11-06"
+                ]
+              },
+              "baseline": {
+                "n": 40557,
+                "distinct_signal_dates": 1262,
+                "distinct_months": 71,
+                "top3_months_share_pct": 6.1,
+                "top3_months": [
+                  [
+                    "2022-12",
+                    830
+                  ],
+                  [
+                    "2023-03",
+                    824
+                  ],
+                  [
+                    "2023-07",
+                    821
+                  ]
+                ],
+                "skipped_limit_up": 5,
+                "insufficient_sample": false,
+                "win_rate_pct": 46.8,
+                "win_rate_ci95_range": [
+                  43.6,
+                  50.5
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.47,
+                "mean_pct": 0.5,
+                "date_equal_mean_pct": 0.65,
+                "p10_pct": -9.45,
+                "worst_pct": -47.49,
+                "best_pct": 326.13,
+                "stop_triggered_count": 0,
+                "stop_triggered_pct": 0.0,
+                "stop_gap_through_count": 0,
+                "limit_down_blocked_trades": 0,
+                "avg_stop_slippage_pct": 0.0,
+                "p95_stop_slippage_pct": 0.0,
+                "worst_stop_slippage_pct": 0.0,
+                "date_range": [
+                  "2021-01-04",
+                  "2026-11-06"
+                ]
+              },
+              "diff": {
+                "win_rate_pp": 2.1,
+                "median_pp": 0.31,
+                "mean_pp": 0.08,
+                "date_equal_mean_pp": -0.28,
+                "p10_pp": 0.92,
+                "worst_pp": 5.05
+              },
+              "statistically_confirmed": false
+            },
+            "stop_loss": {
+              "pattern": {
+                "n": 11492,
+                "distinct_signal_dates": 1243,
+                "distinct_months": 71,
+                "top3_months_share_pct": 7.4,
+                "top3_months": [
+                  [
+                    "2023-12",
+                    302
+                  ],
+                  [
+                    "2024-01",
+                    274
+                  ],
+                  [
+                    "2026-01",
+                    273
+                  ]
+                ],
+                "skipped_limit_up": 1,
+                "insufficient_sample": false,
+                "win_rate_pct": 46.5,
+                "win_rate_ci95_range": [
+                  42.6,
+                  50.8
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.53,
+                "mean_pct": 0.47,
+                "date_equal_mean_pct": 0.27,
+                "p10_pct": -8.2,
+                "worst_pct": -24.75,
+                "best_pct": 398.16,
+                "stop_triggered_count": 2451,
+                "stop_triggered_pct": 21.3,
+                "stop_gap_through_count": 220,
+                "limit_down_blocked_trades": 1,
+                "avg_stop_slippage_pct": -0.12,
+                "p95_stop_slippage_pct": -0.56,
+                "worst_stop_slippage_pct": -17.99,
+                "date_range": [
+                  "2021-01-05",
+                  "2026-11-06"
+                ]
+              },
+              "baseline": {
+                "n": 40557,
+                "distinct_signal_dates": 1262,
+                "distinct_months": 71,
+                "top3_months_share_pct": 6.1,
+                "top3_months": [
+                  [
+                    "2022-12",
+                    830
+                  ],
+                  [
+                    "2023-03",
+                    824
+                  ],
+                  [
+                    "2023-07",
+                    821
+                  ]
+                ],
+                "skipped_limit_up": 5,
+                "insufficient_sample": false,
+                "win_rate_pct": 43.7,
+                "win_rate_ci95_range": [
+                  40.4,
+                  47.4
+                ],
+                "ci_method": "monthly_block_bootstrap",
+                "median_pct": -0.99,
+                "mean_pct": 0.3,
+                "date_equal_mean_pct": 0.35,
+                "p10_pct": -8.2,
+                "worst_pct": -24.94,
+                "best_pct": 326.13,
+                "stop_triggered_count": 10406,
+                "stop_triggered_pct": 25.7,
+                "stop_gap_through_count": 1071,
+                "limit_down_blocked_trades": 4,
+                "avg_stop_slippage_pct": -0.15,
+                "p95_stop_slippage_pct": -0.83,
+                "worst_stop_slippage_pct": -18.2,
+                "date_range": [
+                  "2021-01-04",
+                  "2026-11-06"
+                ]
+              },
+              "diff": {
+                "win_rate_pp": 2.8,
+                "median_pp": 0.46,
+                "mean_pp": 0.17,
+                "date_equal_mean_pp": -0.08,
+                "p10_pp": 0.0,
+                "worst_pp": 0.19
+              },
+              "statistically_confirmed": false
+            }
+          }
+        }
+      }
+    }
+  }
+}

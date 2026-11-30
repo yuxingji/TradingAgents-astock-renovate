@@ -255,7 +255,10 @@ def test_eastmoney_kline_negative_cooldown_skips_second_attempt(tmp_path):
     def fake_tx(*args, **kwargs):
         nonlocal tx_calls
         tx_calls += 1
-        return _make_df([10.0, 10.2], [10.3, 10.4], [9.9, 10.0], [10.1, 10.3], [1000.0, 1100.0])
+        df = _make_df([10.0, 10.2], [10.3, 10.4], [9.9, 10.0], [10.1, 10.3], [1000.0, 1100.0])
+        if tx_calls == 1:
+            df["turnover_pct"] = 0.0  # simulate host without native turnover -> triggers estimation
+        return df
 
     client._fetch_em_kline = fake_em  # type: ignore[method-assign]
     client._fetch_tencent_kline = fake_tx  # type: ignore[method-assign]
@@ -264,7 +267,7 @@ def test_eastmoney_kline_negative_cooldown_skips_second_attempt(tmp_path):
     df1, est1 = client.fetch_daily_kline("600519", years=1)
     df2, est2 = client.fetch_daily_kline("000001", years=1)
     assert not df1.empty and est1 is True
-    assert not df2.empty and est2 is True
+    assert not df2.empty and est2 is False  # native turnover from proxy.finance.qq.com preserved
     assert em_calls == 1  # Second stock skipped Eastmoney immediately!
     assert tx_calls == 2
 
@@ -408,3 +411,185 @@ def test_p95_stop_slippage_and_strict_confirmation_margin():
     # Clear margin (>= 1.0pp above baseline) IS confirmed
     pat_clear = {"n": 1017, "distinct_signal_dates": 399, "win_rate_ci95_range": [49.5, 61.0]}
     assert is_edge_confirmed(pat_clear, base_edge, diff_edge) is True
+
+
+def test_batch4_broad_etf_surge_strictly_pit_and_rolling_p95():
+    """Study 1: broad ETF share surge uses ONLY prior 60 days' P95 (never peeks ahead)."""
+    from renovate.analytics.backtest import RadarValidationParams, evaluate_broad_etf_surge_study
+
+    n = 160
+    closes = [3500.0 + i * 2.0 for i in range(n)]
+    opens = closes[:]
+    highs = [c * 1.01 for c in closes]
+    lows = [c * 0.99 for c in closes]
+    vols = [1e8] * n
+    idx_df = _make_df(opens, highs, lows, closes, vols, start="2025-01-02")
+    dates = idx_df["date"].tolist()
+
+    # Steady 0.1% daily share growth, with one huge +5.0% jump on day 80
+    shares_by_date: dict[str, dict[str, float]] = {}
+    sh = 100.0
+    for i, d in enumerate(dates):
+        if i == 80:
+            sh *= 1.05
+        else:
+            sh *= 1.001
+        shares_by_date[d] = {"510300": sh, "510310": sh * 0.5, "510050": sh * 0.4}
+
+    res = evaluate_broad_etf_surge_study(
+        csi300_index_df=idx_df,
+        sse_shares_by_date=shares_by_date,
+        radar_params=RadarValidationParams(etf_lookback_days=60, etf_surge_percentile=95.0),
+    )
+    oos = res["splits"]["out_of_sample"]
+    assert oos["surge_signal_days_raw"] == 1
+    assert oos["horizons"]["5d"]["pattern"]["n"] == 1
+    assert oos["horizons"]["5d"]["pattern"]["distinct_signal_dates"] == 1
+    assert oos["horizons"]["5d"]["pattern"]["date_range"] == [dates[80], dates[80]]
+
+
+def test_batch4_main_fund_flow_rank_splits_surged_vs_not_surged():
+    """Study 2: top-10% 5d fund flow splits signal days into surged (>=7%) and not_surged (<7%)."""
+    from renovate.analytics.backtest import RadarValidationParams, evaluate_main_fund_flow_rank_study
+
+    n = 60
+    stock_dfs: dict[str, pd.DataFrame] = {}
+    fflow_by_code: dict[str, list[tuple[str, float]]] = {}
+    dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2026-06-04", periods=n)]
+
+    for s_idx in range(10):
+        code = f"60000{s_idx}"
+        closes = [10.0] * n
+        if s_idx == 0:
+            # Top inflow stock #0 surges +8% on day 15
+            closes[15] = 10.8
+            for k in range(16, n):
+                closes[k] = 11.2
+        elif s_idx == 1:
+            # Top inflow stock #1 stays flat (+1%) on day 30
+            closes[30] = 10.1
+            for k in range(31, n):
+                closes[k] = 10.6
+        opens = [closes[max(0, i - 1)] for i in range(n)]
+        highs = [max(o, c) * 1.01 for o, c in zip(opens, closes)]
+        lows = [min(o, c) * 0.99 for o, c in zip(opens, closes)]
+        vols = [100000.0] * n
+        df = _make_df(opens, highs, lows, closes, vols, start="2026-06-04")
+        stock_dfs[code] = df
+
+        ff = []
+        for i, d in enumerate(dates):
+            # Distinct baseline so stock #9 leads normal days; #0 leads ONLY on day 15 (+8%), #1 ONLY on day 30 (+1%)
+            val = 1e6 * (s_idx + 1)
+            if s_idx == 0 and i == 15:
+                val = 9e8
+            elif s_idx == 1 and i == 30:
+                val = 9e8
+            ff.append((d, val))
+        fflow_by_code[code] = ff
+
+    res = evaluate_main_fund_flow_rank_study(
+        stock_dfs=stock_dfs,
+        fflow_by_code=fflow_by_code,
+        radar_params=RadarValidationParams(fflow_top_pct=0.10, fflow_min_cross_section=5, fflow_surged_pct_chg=7.0),
+    )
+    h5 = res["splits"]["out_of_sample"]["horizons"]["5d"]
+    assert h5["all_top10pct"]["pattern"]["n"] >= 2
+    assert h5["surged_ge_7pct"]["pattern"]["n"] >= 1
+    assert h5["not_surged_lt_7pct"]["pattern"]["n"] >= 1
+    assert "oos_confirmed" in res
+
+
+def test_batch4_daily_late_session_proxy_is_strictly_pit():
+    """Study 3: daily late-session proxy respects PIT invariance and triggers on close near high + mild vol."""
+    from renovate.analytics.backtest import signal_late_session_daily_proxy
+
+    n = 40
+    opens = [10.0] * n
+    highs = [10.2] * n
+    lows = [9.8] * n
+    closes = [10.0] * n
+    vols = [100000.0] * n
+
+    # Bar 25: close near high (CLV = 0.95), pct_chg = +2.0%, vol = 1.5x MA20 -> MUST trigger
+    opens[25] = 10.0
+    lows[25] = 9.9
+    highs[25] = 10.22
+    closes[25] = 10.20
+    vols[25] = 155000.0
+
+    df = _make_df(opens, highs, lows, closes, vols)
+    assert signal_late_session_daily_proxy(df, 24) is False
+    assert signal_late_session_daily_proxy(df, 25) is True
+
+    # Appending extreme future bars must NEVER alter bar 25
+    ext = _make_df(
+        opens + [50.0] * 10,
+        highs + [55.0] * 10,
+        lows + [45.0] * 10,
+        closes + [52.0] * 10,
+        vols + [9e6] * 10,
+    )
+    assert signal_late_session_daily_proxy(ext, 25) is True
+
+
+def test_tencent_kline_multi_host_failover_and_native_turnover(tmp_path):
+    """If one Tencent host returns WAF 501, _fetch_tencent_kline fails over cleanly
+    and parses native turnover_pct (col 7) + amount (col 8, 万元 -> 元) when present."""
+    from datetime import date
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from renovate.config import AppConfig
+    from renovate.data.client import AShareDataClient
+
+    cfg = AppConfig(cache_db_path=tmp_path / "c.sqlite3", journal_db_path=tmp_path / "j.sqlite3")
+    client = AShareDataClient(cfg)
+    called_urls: list[str] = []
+
+    def fake_get(url, params=None, timeout=12.0, **kwargs):
+        called_urls.append(url)
+        if "proxy.finance.qq.com" in url:
+            # Simulate primary host succeeding with native turnover & amount
+            return SimpleNamespace(
+                raise_for_status=lambda: None,
+                json=lambda: {
+                    "code": 0,
+                    "data": {
+                        "sz002714": {
+                            "qfqday": [
+                                ["2026-11-26", "43.00", "43.50", "43.80", "42.90", "500000.00", {}, "1.50", "215000.00", ""],
+                                ["2026-11-27", "43.55", "42.95", "43.55", "42.12", "546049.00", {}, "1.66", "232643.07", ""],
+                            ]
+                        }
+                    },
+                },
+            )
+        raise ConnectionError("should not be reached when primary succeeds")
+
+    with patch.object(client._session, "get", side_effect=fake_get):
+        df = client._fetch_tencent_kline("sz002714", years=1, end_date=date(2026, 11, 27), adjust="qfq")
+    assert len(df) == 2
+    assert df.iloc[-1]["turnover_pct"] == 1.66
+    assert df.iloc[-1]["amount"] == 2326430700.0
+
+    # Now test failover when proxy.finance.qq.com returns 501 -> falls over to ifzq.gtimg.cn
+    failover_urls: list[str] = []
+
+    def fake_failover(url, params=None, timeout=12.0, **kwargs):
+        failover_urls.append(url)
+        if "proxy.finance.qq.com" in url:
+            raise RuntimeError("501 WAF")
+        return SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {
+                "code": 0,
+                "data": {"sz002714": {"qfqday": [["2026-11-27", "43.55", "42.95", "43.55", "42.12", "546049.00"]]}},
+            },
+        )
+
+    with patch.object(client._session, "get", side_effect=fake_failover):
+        df2 = client._fetch_tencent_kline("sz002714", years=1, end_date=date(2026, 11, 27), adjust="qfq")
+    assert len(df2) == 1
+    assert any("proxy.finance.qq.com" in u for u in failover_urls)
+    assert any("ifzq.gtimg.cn" in u for u in failover_urls)

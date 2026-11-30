@@ -481,9 +481,14 @@ def test_speculative_radar_excludes_bonds_and_etfs_and_tags_st_stocks():
                     "lhb_net_buy_yi": 5.0, "reason": "ETF异动",
                 },
                 {
-                    "code": "000888", "name": "*ST示例", "trade_date": "2026-11-27",
-                    "close": 5.20, "change_pct": 5.05, "turnover_pct": 14.0,
+                    "code": "002667", "name": "*ST威领", "trade_date": "2026-11-27",
+                    "close": 18.85, "change_pct": 9.98, "turnover_pct": 14.0,
                     "lhb_net_buy_yi": 0.45, "reason": "日涨幅偏离值达7%",
+                },
+                {
+                    "code": "000888", "name": "ST小幅示例", "trade_date": "2026-11-27",
+                    "close": 5.20, "change_pct": 5.05, "turnover_pct": 13.0,
+                    "lhb_net_buy_yi": 0.25, "reason": "连续三日异常波动",
                 },
                 {
                     "code": "300888", "name": "ST创业示例", "trade_date": "2026-11-27",
@@ -506,14 +511,20 @@ def test_speculative_radar_excludes_bonds_and_etfs_and_tags_st_stocks():
     assert "123255" not in codes
     assert "510300" not in codes
     assert "161005" not in codes
-    assert set(codes) == {"000888", "300888"}
+    assert set(codes) == {"002667", "000888", "300888"}
 
     by_code = {it.code: it for it in resp.items}
-    # Main board *ST -> ±5% limit, "ST" tag, and 5.05% triggers "大幅涨跌停波动"
-    st_main = by_code["000888"]
-    assert st_main.board_limit_pct == 5
-    assert "ST" in st_main.risk_tags
-    assert "大幅涨跌停波动" in st_main.risk_tags
+    # Main board *ST (revised 2026-07-06 rule) -> ±10% limit, "ST" tag, +9.98% triggers "大幅涨跌停波动"
+    st_limit_up = by_code["002667"]
+    assert st_limit_up.board_limit_pct == 10
+    assert "ST" in st_limit_up.risk_tags
+    assert "大幅涨跌停波动" in st_limit_up.risk_tags
+
+    # Main board ST moving +5.05% is NOT near ±10% limit -> "ST" tag present, NOT "大幅涨跌停波动"
+    st_mid = by_code["000888"]
+    assert st_mid.board_limit_pct == 10
+    assert "ST" in st_mid.risk_tags
+    assert "大幅涨跌停波动" not in st_mid.risk_tags
 
     # ChiNext ST -> ±20% limit + "ST" tag
     st_chinext = by_code["300888"]

@@ -923,3 +923,471 @@ def export_params_metadata(
         "pattern_params": asdict(pattern_params),
         "execution_params": asdict(exec_params),
     }
+
+
+# ---------------------------------------------------------------------------
+# Batch 4: Empirical Validation of Radar Signals (ETF Surge, Fund Flow, Late Proxy)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RadarValidationParams:
+    """Locked parameters for Batch 4 empirical validation of radar signals."""
+
+    # Study 1: Broad-based ETF single-day share surge -> CSI 300 forward 5d / 15d
+    etf_codes: tuple[str, ...] = ("510300", "510310", "510050")
+    etf_lookback_days: int = 60
+    etf_surge_percentile: float = 95.0
+
+    # Study 2: Individual stock 5-day main-force net inflow top-10% cross-sectional rank
+    fflow_sum_days: int = 5
+    fflow_top_pct: float = 0.10
+    fflow_min_cross_section: int = 50
+    fflow_surged_pct_chg: float = 7.0
+
+    # Study 3: Daily late-session mild-accumulation proxy (尾盘代理指标：日线版)
+    late_clv_min: float = 0.80        # (close - low) / (high - low) >= 0.80
+    late_pct_chg_min: float = -2.0
+    late_pct_chg_max: float = 4.0
+    late_vol_window: int = 20
+    late_vol_min_ratio: float = 1.15
+    late_vol_max_ratio: float = 2.20
+
+
+DEFAULT_RADAR_PARAMS = RadarValidationParams()
+
+
+def _signal_late_session_daily_proxy_arrays(
+    opens: np.ndarray,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    pcts: np.ndarray,
+    vols: np.ndarray,
+    t: int,
+    params: RadarValidationParams = DEFAULT_RADAR_PARAMS,
+) -> bool:
+    """Array-level PIT implementation of daily late-session proxy (strictly <= t)."""
+    if t < params.late_vol_window - 1 or t >= len(closes):
+        return False
+    hi = float(highs[t])
+    lo = float(lows[t])
+    cl = float(closes[t])
+    if lo <= 0 or hi <= lo or cl <= 0:
+        return False
+    clv = (cl - lo) / (hi - lo)
+    if clv < params.late_clv_min:
+        return False
+    chg = float(pcts[t])
+    if not (params.late_pct_chg_min <= chg <= params.late_pct_chg_max):
+        return False
+    vol_t = float(vols[t])
+    vol_ma = float(np.mean(vols[t + 1 - params.late_vol_window : t + 1]))
+    if vol_ma <= 0:
+        return False
+    vr = vol_t / vol_ma
+    return params.late_vol_min_ratio <= vr <= params.late_vol_max_ratio
+
+
+def signal_late_session_daily_proxy(
+    df: pd.DataFrame,
+    t: int,
+    params: RadarValidationParams = DEFAULT_RADAR_PARAMS,
+) -> bool:
+    """Daily proxy for late-session mild buying: close in top 20% of range, -2%..+4% move, 1.15x..2.20x vol."""
+    if df is None or t < 0 or t >= len(df):
+        return False
+    sub = df.iloc[: t + 1]
+    opens, highs, lows, closes, pcts, vols = _extract_ohlcv_arrays(sub)
+    return _signal_late_session_daily_proxy_arrays(opens, highs, lows, closes, pcts, vols, t, params)
+
+
+def evaluate_broad_etf_surge_study(
+    csi300_index_df: pd.DataFrame,
+    sse_shares_by_date: dict[str, dict[str, float]],
+    radar_params: RadarValidationParams = DEFAULT_RADAR_PARAMS,
+    exec_params: ExecutionParams = DEFAULT_EXEC_PARAMS,
+) -> dict[str, Any]:
+    """Study 1: CSI 300 forward 5d/15d returns after broad-ETF daily share growth > prior-60d P95.
+
+    Strictly PIT: rolling P95 uses ONLY the prior `etf_lookback_days` valid daily share growth
+    observations strictly before day `t`. Buys CSI 300 (`000300`) at day `t + 1` open.
+    """
+    if csi300_index_df is None or csi300_index_df.empty:
+        return {"error": "CSI 300 index dataframe is empty"}
+
+    df_sorted = csi300_index_df.sort_values("date").reset_index(drop=True)
+    dates = df_sorted["date"].astype(str).str.slice(0, 10).tolist()
+    opens, highs, lows, closes, _, _ = _extract_ohlcv_arrays(df_sorted)
+
+    etf_codes = radar_params.etf_codes
+    agg_shares: list[float | None] = []
+    for d in dates:
+        day_map = sse_shares_by_date.get(d)
+        if day_map and all((c in day_map and day_map[c] > 0) for c in etf_codes):
+            agg_shares.append(sum(float(day_map[c]) for c in etf_codes))
+        else:
+            agg_shares.append(None)
+
+    # Daily share growth rate (%) strictly between consecutive trading days
+    growth_pct: list[float | None] = [None] * len(dates)
+    for i in range(1, len(dates)):
+        if agg_shares[i] is not None and agg_shares[i - 1] is not None and agg_shares[i - 1] > 0:
+            growth_pct[i] = (agg_shares[i] / agg_shares[i - 1] - 1.0) * 100.0
+
+    # Strictly PIT surge flag: growth_pct[t] > 0 AND > percentile(prior 60 valid growth_pcts strictly < t)
+    surge_flags: list[bool] = [False] * len(dates)
+    valid_history: list[float] = []
+    for t in range(len(dates)):
+        g = growth_pct[t]
+        if g is not None:
+            if len(valid_history) >= radar_params.etf_lookback_days:
+                window = valid_history[-radar_params.etf_lookback_days :]
+                p_thresh = float(np.percentile(window, radar_params.etf_surge_percentile))
+                if g > 0.0 and g > p_thresh + 1e-9:
+                    surge_flags[t] = True
+            valid_history.append(g)
+
+    splits = {
+        "in_sample": (exec_params.in_sample_start, exec_params.in_sample_end),
+        "out_of_sample": (exec_params.out_of_sample_start, exec_params.out_of_sample_end),
+        "full": (exec_params.in_sample_start, exec_params.out_of_sample_end),
+    }
+
+    split_results: dict[str, Any] = {}
+    for split_name, (ds, de) in splits.items():
+        horizon_out: dict[str, Any] = {}
+        eligible_indices = [
+            t for t in range(len(dates))
+            if ds <= dates[t] <= de and growth_pct[t] is not None
+        ]
+        surge_day_count = sum(1 for t in eligible_indices if surge_flags[t])
+
+        for h in exec_params.horizons:
+            pat_trades: list[SimulatedTrade] = []
+            last_sig = -10**9
+            for t in eligible_indices:
+                if t + 1 + h >= len(dates):
+                    continue
+                if not surge_flags[t] or (t - last_sig < exec_params.cooldown_days):
+                    continue
+                last_sig = t
+                tr, _ = _execute_single_trade_arrays(
+                    dates, opens, highs, lows, closes, "000300", t, h, False, exec_params
+                )
+                if tr is not None:
+                    pat_trades.append(tr)
+
+            base_trades, base_skipped = simulate_baseline_trades(
+                df=df_sorted,
+                code="000300",
+                horizon=h,
+                use_stop_loss=False,
+                date_start=ds,
+                date_end=de,
+                exec_params=exec_params,
+            )
+            pat_s = summarize_trades(pat_trades, 0, exec_params)
+            base_s = summarize_trades(base_trades, base_skipped, exec_params)
+            diff = compute_diff_vs_baseline(pat_s, base_s)
+            confirmed = is_edge_confirmed(pat_s, base_s, diff)
+            horizon_out[f"{h}d"] = {
+                "pattern": pat_s,
+                "baseline": base_s,
+                "diff": diff,
+                "statistically_confirmed": confirmed,
+            }
+
+        split_results[split_name] = {
+            "window": [ds, de],
+            "valid_etf_days": len(eligible_indices),
+            "surge_signal_days_raw": surge_day_count,
+            "horizons": horizon_out,
+        }
+
+    oos_5d_ok = bool(split_results["out_of_sample"]["horizons"]["5d"]["statistically_confirmed"])
+    oos_15d_ok = bool(split_results["out_of_sample"]["horizons"]["15d"]["statistically_confirmed"])
+    return {
+        "study": "broad_etf_single_day_share_surge",
+        "etf_codes": list(etf_codes),
+        "target_index": "000300",
+        "params": asdict(radar_params),
+        "etf_share_days_loaded": sum(1 for x in agg_shares if x is not None),
+        "oos_confirmed_5d": oos_5d_ok,
+        "oos_confirmed_15d": oos_15d_ok,
+        "oos_confirmed": oos_5d_ok or oos_15d_ok,
+        "splits": split_results,
+    }
+
+
+def evaluate_main_fund_flow_rank_study(
+    stock_dfs: dict[str, pd.DataFrame],
+    fflow_by_code: dict[str, list[tuple[str, float]]],
+    radar_params: RadarValidationParams = DEFAULT_RADAR_PARAMS,
+    exec_params: ExecutionParams = DEFAULT_EXEC_PARAMS,
+) -> dict[str, Any]:
+    """Study 2: CSI 300 top-10% 5-day main-force net inflow -> forward 5d/15d vs baseline.
+
+    Explicitly reports 3 groups to test whether Eastmoney fund flow merely mirrors price:
+    - `all_top10pct`: all stocks ranked in daily top 10% by 5-day cumulative net inflow
+    - `surged_ge_7pct`: subset whose signal-day `pct_chg >= 7.0%`
+    - `not_surged_lt_7pct`: subset whose signal-day `pct_chg < 7.0%`
+    """
+    # Pre-extract per-stock OHLCV arrays + date-to-index maps and rolling 5-day net inflow sums
+    prepared: dict[str, tuple[list[str], dict[str, int], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    date_to_scores: dict[str, list[tuple[float, str, int, float]]] = defaultdict(list)
+
+    all_ff_dates: set[str] = set()
+    sum_n = radar_params.fflow_sum_days
+
+    for code, df in stock_dfs.items():
+        ff_rows = fflow_by_code.get(code)
+        if df is None or len(df) < 30 or not ff_rows or len(ff_rows) < sum_n:
+            continue
+        df_s = df.sort_values("date").reset_index(drop=True)
+        dates = df_s["date"].astype(str).str.slice(0, 10).tolist()
+        date_idx = {d: i for i, d in enumerate(dates)}
+        opens, highs, lows, closes, pcts, vols = _extract_ohlcv_arrays(df_s)
+        prepared[code] = (dates, date_idx, opens, highs, lows, closes, pcts, vols)
+
+        ff_sorted = sorted(ff_rows, key=lambda x: x[0])
+        vals = [float(v) for _, v in ff_sorted]
+        for i in range(sum_n - 1, len(ff_sorted)):
+            d = ff_sorted[i][0]
+            t = date_idx.get(d)
+            if t is None:
+                continue
+            sum_5d = sum(vals[i + 1 - sum_n : i + 1])
+            all_ff_dates.add(d)
+            date_to_scores[d].append((sum_5d, code, t, float(pcts[t])))
+
+    if not all_ff_dates:
+        return {
+            "study": "csi300_5d_main_fund_flow_top10pct",
+            "error": "No overlapping fund-flow history and K-line dates available",
+            "oos_confirmed": False,
+        }
+
+    sorted_dates = sorted(all_ff_dates)
+    min_cs = min(radar_params.fflow_min_cross_section, max(5, len(prepared) // 2))
+    valid_dates = [d for d in sorted_dates if len(date_to_scores[d]) >= min_cs]
+    if not valid_dates:
+        return {
+            "study": "csi300_5d_main_fund_flow_top10pct",
+            "error": "Insufficient cross-sectional coverage per date",
+            "oos_confirmed": False,
+        }
+
+    data_start, data_end = valid_dates[0], valid_dates[-1]
+    has_in_sample = data_start <= exec_params.in_sample_end
+
+    # Determine splits based on actual available history (Eastmoney fflow typically covers ~120 trading days in 2026)
+    eval_splits: dict[str, tuple[str, str]] = {"out_of_sample": (max(data_start, exec_params.out_of_sample_start), data_end)}
+    if has_in_sample:
+        eval_splits["in_sample"] = (max(data_start, exec_params.in_sample_start), exec_params.in_sample_end)
+
+    split_out: dict[str, Any] = {}
+    for split_name, (ds, de) in eval_splits.items():
+        split_dates = [d for d in valid_dates if ds <= d <= de]
+        horizons_out: dict[str, Any] = {}
+
+        for h in exec_params.horizons:
+            # Same-window unconditional baseline across all prepared stocks
+            base_trades: list[SimulatedTrade] = []
+            base_skipped = 0
+            for code in prepared:
+                bt, bs = simulate_baseline_trades(
+                    df=stock_dfs[code],
+                    code=code,
+                    horizon=h,
+                    use_stop_loss=False,
+                    date_start=ds,
+                    date_end=de,
+                    exec_params=ExecutionParams(
+                        horizons=exec_params.horizons,
+                        cooldown_days=exec_params.cooldown_days,
+                        round_trip_cost=exec_params.round_trip_cost,
+                        stop_loss_pct=exec_params.stop_loss_pct,
+                        warmup_bars=5,
+                        bootstrap_resamples=exec_params.bootstrap_resamples,
+                        bootstrap_seed=exec_params.bootstrap_seed,
+                    ),
+                )
+                base_trades.extend(bt)
+                base_skipped += bs
+            base_s = summarize_trades(base_trades, base_skipped, exec_params)
+
+            # Execute cross-sectional top-10% trades with per-stock 10-day cooldown
+            all_trades: list[SimulatedTrade] = []
+            all_skipped = 0
+            surged_trades: list[SimulatedTrade] = []
+            surged_skipped = 0
+            quiet_trades: list[SimulatedTrade] = []
+            quiet_skipped = 0
+            last_sig_by_code: dict[str, int] = {}
+
+            for d in split_dates:
+                ranked = sorted(date_to_scores[d], key=lambda x: x[0], reverse=True)
+                k = max(1, int(round(len(ranked) * radar_params.fflow_top_pct)))
+                for _, code, t, day_pct_chg in ranked[:k]:
+                    prev_t = last_sig_by_code.get(code, -10**9)
+                    if t - prev_t < exec_params.cooldown_days:
+                        continue
+                    dates, _, opens, highs, lows, closes, _, _ = prepared[code]
+                    if t + 1 + h >= len(dates):
+                        continue
+                    last_sig_by_code[code] = t
+                    tr, skipped = _execute_single_trade_arrays(
+                        dates, opens, highs, lows, closes, code, t, h, False, exec_params
+                    )
+                    is_surged = day_pct_chg >= radar_params.fflow_surged_pct_chg
+                    if skipped:
+                        all_skipped += 1
+                        if is_surged:
+                            surged_skipped += 1
+                        else:
+                            quiet_skipped += 1
+                    elif tr is not None:
+                        all_trades.append(tr)
+                        if is_surged:
+                            surged_trades.append(tr)
+                        else:
+                            quiet_trades.append(tr)
+
+            groups: dict[str, Any] = {}
+            for gname, g_trades, g_skip in (
+                ("all_top10pct", all_trades, all_skipped),
+                ("surged_ge_7pct", surged_trades, surged_skipped),
+                ("not_surged_lt_7pct", quiet_trades, quiet_skipped),
+            ):
+                gs = summarize_trades(g_trades, g_skip, exec_params)
+                gdiff = compute_diff_vs_baseline(gs, base_s)
+                groups[gname] = {
+                    "pattern": gs,
+                    "baseline": base_s,
+                    "diff": gdiff,
+                    "statistically_confirmed": is_edge_confirmed(gs, base_s, gdiff),
+                }
+
+            horizons_out[f"{h}d"] = groups
+
+        split_out[split_name] = {
+            "window": [ds, de],
+            "trading_days_evaluated": len(split_dates),
+            "horizons": horizons_out,
+        }
+
+    oos_h = split_out["out_of_sample"]["horizons"]
+    oos_all_ok = bool(oos_h["5d"]["all_top10pct"]["statistically_confirmed"] or oos_h["15d"]["all_top10pct"]["statistically_confirmed"])
+    oos_quiet_ok = bool(oos_h["5d"]["not_surged_lt_7pct"]["statistically_confirmed"] or oos_h["15d"]["not_surged_lt_7pct"]["statistically_confirmed"])
+
+    return {
+        "study": "csi300_5d_main_fund_flow_top10pct",
+        "stocks_with_fflow": len(prepared),
+        "data_date_range": [data_start, data_end],
+        "trading_days_total": len(valid_dates),
+        "in_sample_available": has_in_sample,
+        "history_depth_note": (
+            f"东财日度资金流历史接口（fflow/daykline）最多仅回溯约 {len(valid_dates)} 个交易日（{data_start} 至 {data_end}），"
+            "不具备 2021–2024 样本内对照期，统计功效有限，需谨慎解读。"
+        ),
+        "params": asdict(radar_params),
+        "oos_confirmed_all": oos_all_ok,
+        "oos_confirmed_not_surged": oos_quiet_ok,
+        "oos_confirmed": oos_all_ok or oos_quiet_ok,
+        "splits": split_out,
+    }
+
+
+def evaluate_daily_late_proxy_study(
+    stock_dfs: dict[str, pd.DataFrame],
+    radar_params: RadarValidationParams = DEFAULT_RADAR_PARAMS,
+    exec_params: ExecutionParams = DEFAULT_EXEC_PARAMS,
+) -> dict[str, Any]:
+    """Study 3: Daily late-session proxy across CSI 300 (hfq), IS 2021-24 vs OOS 2025-26."""
+    splits = {
+        "in_sample": (exec_params.in_sample_start, exec_params.in_sample_end),
+        "out_of_sample": (exec_params.out_of_sample_start, exec_params.out_of_sample_end),
+        "full": (exec_params.in_sample_start, exec_params.out_of_sample_end),
+    }
+
+    split_out: dict[str, Any] = {}
+    for split_name, (ds, de) in splits.items():
+        horizons_out: dict[str, Any] = {}
+        for h in exec_params.horizons:
+            variant_out: dict[str, Any] = {}
+            for variant_name, use_stop in (("hold", False), ("stop_loss", True)):
+                pat_trades: list[SimulatedTrade] = []
+                pat_skipped = 0
+                base_trades: list[SimulatedTrade] = []
+                base_skipped = 0
+
+                for code, df in stock_dfs.items():
+                    if df is None or len(df) < exec_params.warmup_bars + h + 2:
+                        continue
+                    df_s = df.sort_values("date").reset_index(drop=True)
+                    dates = df_s["date"].astype(str).str.slice(0, 10).tolist()
+                    opens, highs, lows, closes, pcts, vols = _extract_ohlcv_arrays(df_s)
+
+                    last_sig = -10**9
+                    for t in range(exec_params.warmup_bars, len(df_s) - h - 1):
+                        d = dates[t]
+                        if d < ds or d > de:
+                            continue
+                        if t - last_sig < exec_params.cooldown_days:
+                            continue
+                        if not _signal_late_session_daily_proxy_arrays(
+                            opens, highs, lows, closes, pcts, vols, t, radar_params
+                        ):
+                            continue
+                        last_sig = t
+                        tr, sk = _execute_single_trade_arrays(
+                            dates, opens, highs, lows, closes, code, t, h, use_stop, exec_params
+                        )
+                        if sk:
+                            pat_skipped += 1
+                        elif tr is not None:
+                            pat_trades.append(tr)
+
+                    bt, bs = simulate_baseline_trades(
+                        df=df_s,
+                        code=code,
+                        horizon=h,
+                        use_stop_loss=use_stop,
+                        date_start=ds,
+                        date_end=de,
+                        exec_params=exec_params,
+                    )
+                    base_trades.extend(bt)
+                    base_skipped += bs
+
+                ps = summarize_trades(pat_trades, pat_skipped, exec_params)
+                bs_sum = summarize_trades(base_trades, base_skipped, exec_params)
+                diff = compute_diff_vs_baseline(ps, bs_sum)
+                variant_out[variant_name] = {
+                    "pattern": ps,
+                    "baseline": bs_sum,
+                    "diff": diff,
+                    "statistically_confirmed": is_edge_confirmed(ps, bs_sum, diff),
+                }
+            horizons_out[f"{h}d"] = variant_out
+
+        split_out[split_name] = {
+            "window": [ds, de],
+            "stock_count": len(stock_dfs),
+            "horizons": horizons_out,
+        }
+
+    oos_5d_ok = bool(split_out["out_of_sample"]["horizons"]["5d"]["hold"]["statistically_confirmed"])
+    oos_15d_ok = bool(split_out["out_of_sample"]["horizons"]["15d"]["hold"]["statistically_confirmed"])
+    return {
+        "study": "daily_late_session_proxy",
+        "label": "尾盘温和买盘日线代理（收盘位于日内上沿20% + 涨幅-2%~+4% + 温和放量1.15~2.2x）",
+        "price_adjustment": "hfq",
+        "stock_count": len(stock_dfs),
+        "params": asdict(radar_params),
+        "oos_confirmed_5d": oos_5d_ok,
+        "oos_confirmed_15d": oos_15d_ok,
+        "oos_confirmed": oos_5d_ok or oos_15d_ok,
+        "splits": split_out,
+    }

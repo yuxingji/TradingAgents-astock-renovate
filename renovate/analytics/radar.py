@@ -73,16 +73,20 @@ def is_st_stock(name: str) -> bool:
 
 
 def _board_label_and_limit(code: str, name: str = "") -> tuple[str, int]:
-    """Return (board_name, actual daily price-limit % int) accounting for ST rules."""
+    """Return (board_name, actual daily price-limit % int).
+
+    Per SSE/SZSE revised Trading Rules effective 2026-07-06, Main-Board risk-warning
+    (ST / *ST) stocks have a ±10% daily price limit (unified with regular Main-Board stocks);
+    ChiNext/STAR remain ±20% and BSE remains ±30%.
+    """
     c = str(code or "").strip()
-    st = is_st_stock(name)
     if c.startswith(("688", "689")):
         return "科创板", 20
     if c.startswith(("300", "301")):
         return "创业板", 20
     if c.startswith(("920", "83", "87", "88", "43", "8", "4")):
         return "北交所", 30
-    return "主板", (5 if st else 10)
+    return "主板", 10
 
 
 # ---------------------------------------------------------------------------

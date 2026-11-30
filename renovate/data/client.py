@@ -328,14 +328,16 @@ class AShareDataClient:
                     with self._em_lock:
                         self._em_kline_cooldown_until = time.time() + 300.0
 
-            # Fallback: Tencent fqkline (extremely reliable, supports both qfq & hfq)
+            # Fallback: Tencent fqkline (multi-host failover: proxy.finance.qq.com -> ifzq.gtimg.cn -> web.ifzq.gtimg.cn)
             if df.empty:
                 try:
                     sym = tencent_symbol or f"{get_market_prefix(code)}{code}"
                     anchor_d = datetime.strptime(cutoff, "%Y-%m-%d").date() if hist else market_today()
                     df = self._fetch_tencent_kline(sym=sym, years=years, end_date=anchor_d, adjust=adjust)
                     if not df.empty and not is_index:
-                        df, turnover_estimated = self._estimate_turnover_from_quote(code, df)
+                        has_native_turnover = float((df["turnover_pct"] > 0).mean()) >= 0.5
+                        if not has_native_turnover:
+                            df, turnover_estimated = self._estimate_turnover_from_quote(code, df)
                 except Exception as exc:
                     logger.warning("Tencent kline failed for %s: %s", code, exc)
 
@@ -411,28 +413,54 @@ class AShareDataClient:
         end_date: date | None = None,
         adjust: str = "qfq",
     ) -> pd.DataFrame:
+        """Fetch daily K-line from Tencent with multi-host failover.
+
+        Primary host `proxy.finance.qq.com/.../newfqkline/get` also returns native
+        daily `turnover_pct` (col 7, %) and `amount` (col 8, 万元 -> *1e4 = 元).
+        Falls back to `ifzq.gtimg.cn` and `web.ifzq.gtimg.cn` if a host returns WAF 501/error.
+        """
         end_d = end_date or market_today()
         start_d = end_d - timedelta(days=years * 366)
         day_field = "hfqday" if adjust == "hfq" else "qfqday"
+        endpoints = (
+            "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get",
+            "https://ifzq.gtimg.cn/appstock/app/fqkline/get",
+            "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+        )
+
         # Tencent returns up to ~640 bars per request; chunk by 2-year windows to get full history
         all_rows: list[dict[str, Any]] = []
         cursor = start_d
         while cursor < end_d:
             chunk_end = min(end_d, cursor + timedelta(days=730))
-            resp = self._session.get(
-                "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
-                params={
-                    "param": f"{sym},day,{cursor.strftime('%Y-%m-%d')},{chunk_end.strftime('%Y-%m-%d')},640,{adjust}"
-                },
-                timeout=12.0,
-            )
-            resp.raise_for_status()
-            payload = resp.json()
+            param_val = f"{sym},day,{cursor.strftime('%Y-%m-%d')},{chunk_end.strftime('%Y-%m-%d')},640,{adjust}"
+            payload = None
+            last_err: Exception | None = None
+            for ep in endpoints:
+                try:
+                    resp = self._session.get(ep, params={"param": param_val}, timeout=12.0)
+                    resp.raise_for_status()
+                    parsed = resp.json()
+                    if isinstance(parsed, dict) and parsed.get("data"):
+                        payload = parsed
+                        break
+                except Exception as exc:
+                    last_err = exc
+                    continue
+            if payload is None:
+                if last_err is not None and not all_rows:
+                    raise last_err
+                cursor = chunk_end + timedelta(days=1)
+                continue
+
             stock_node = (payload.get("data") or {}).get(sym) or {}
             bars = stock_node.get(day_field) or stock_node.get("day") or []
             for bar in bars:
                 if len(bar) < 6:
                     continue
+                # newfqkline layout: [date, open, close, high, low, vol_hands, {}, turnover_pct, amount_wan, ...]
+                turnover_val = self._safe_float(bar[7], default=0.0) if len(bar) > 7 and not isinstance(bar[7], dict) else 0.0
+                amount_wan = self._safe_float(bar[8], default=0.0) if len(bar) > 8 and not isinstance(bar[8], dict) else 0.0
                 all_rows.append(
                     {
                         "date": str(bar[0])[:10],
@@ -441,9 +469,9 @@ class AShareDataClient:
                         "high": self._safe_float(bar[3]),
                         "low": self._safe_float(bar[4]),
                         "volume": self._safe_float(bar[5]),
-                        "amount": 0.0,
+                        "amount": round(amount_wan * 1e4, 2) if amount_wan > 0 else 0.0,
                         "pct_chg": 0.0,
-                        "turnover_pct": 0.0,
+                        "turnover_pct": round(turnover_val, 4) if turnover_val > 0 else 0.0,
                     }
                 )
             cursor = chunk_end + timedelta(days=1)
@@ -763,6 +791,66 @@ class AShareDataClient:
             logger.warning("Fund flow fetch failed for %s: %s", code, exc)
             warnings.append("主力资金流数据暂时不可用")
             return None, None
+
+    def fetch_daily_fund_flow_history(self, code: str) -> list[tuple[str, float]]:
+        """Fetch maximum available daily main-force net inflow history from Eastmoney `fflow/daykline/get`.
+
+        Live verification note: Eastmoney's public endpoint returns at most ~120 recent trading
+        days (~6 months). Values are returned as `(YYYY-MM-DD, main_net_inflow_yuan)`.
+        """
+        cache_key = f"fflow_daily:{code}"
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return [(str(d), float(v)) for d, v in cached]
+
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                if attempt > 0:
+                    time.sleep(1.0 * attempt + random.uniform(0.2, 0.6))
+                with self._em_lock:
+                    elapsed = time.time() - self._em_last_call
+                    wait = max(self.config.em_min_interval, 0.6) - elapsed
+                    if wait > 0:
+                        time.sleep(wait + random.uniform(0.05, 0.2))
+                    try:
+                        resp = self._session.get(
+                            "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get",
+                            params={
+                                "lmt": "0",
+                                "klt": "101",
+                                "secid": get_em_secid(code),
+                                "fields1": "f1,f2,f3,f7",
+                                "fields2": "f51,f52,f53,f54,f55,f56",
+                                "ut": _EM_UT,
+                            },
+                            headers={
+                                "User-Agent": _UA,
+                                "Referer": "https://data.eastmoney.com/",
+                                "Connection": "close",
+                            },
+                            timeout=12.0,
+                        )
+                        resp.raise_for_status()
+                    finally:
+                        self._em_last_call = time.time()
+                klines = (resp.json().get("data") or {}).get("klines") or []
+                rows: list[tuple[str, float]] = []
+                for line in klines:
+                    parts = line.split(",")
+                    if len(parts) < 2:
+                        continue
+                    d = parts[0][:10]
+                    net_yuan = self._safe_float(parts[1], default=0.0)
+                    if len(d) == 10:
+                        rows.append((d, net_yuan))
+                if rows:
+                    self.cache.set(cache_key, [[d, v] for d, v in rows], ttl_seconds=3600 * 12)
+                return rows
+            except Exception as exc:
+                last_exc = exc
+        logger.warning("Daily fund flow history fetch failed for %s after 3 attempts: %s", code, last_exc)
+        return []
 
     # ------------------------------------------------------------------
     # Batch 3: Capital Flow Radar (ETF Shares, CSI300/SSE50, Intraday 5m, LHB)
