@@ -236,6 +236,8 @@ def _collect_typed_payload_numbers(
         val = float(obj)
         b = _classify_key(key)
         buckets[b].add(val)
+        if key.lower() == "current_multiple":
+            buckets["current_multiple"].add(val)
         if b == "amount_yi":
             buckets["amount_wan"].add(val * 10000.0)
         elif b == "amount_wan":
@@ -330,6 +332,7 @@ def verify_llm_numbers_against_payload(text: str, payload: dict[str, Any]) -> tu
         "price": set(),
         "pct": set(),
         "multiple": set(),
+        "current_multiple": set(),
         "amount_yi": set(),
         "amount_wan": set(),
         "other": set(),
@@ -373,7 +376,12 @@ def verify_llm_numbers_against_payload(text: str, payload: dict[str, Any]) -> tu
         if unit_str in ("%", "pct", "个百分点"):
             grounded = _matches_exact_rounded(val, decimals, buckets["pct"], allow_int_rounding=False)
         elif unit_str in ("倍", "x", "X"):
-            grounded = _matches_exact_rounded(val, decimals, buckets["multiple"], allow_int_rounding=True)
+            # Only current PE/PB multiples allow integer rounding (e.g. 24.2 -> "24 倍");
+            # quantile multiples (P25/P50/P75) & consensus forward PEs require exact precision matching.
+            grounded = _matches_exact_rounded(val, decimals, buckets["multiple"], allow_int_rounding=False) or (
+                decimals == 0
+                and _matches_exact_rounded(val, decimals, buckets["current_multiple"], allow_int_rounding=True)
+            )
         elif unit_str in ("亿", "亿元"):
             grounded = _matches_exact_rounded(val, decimals, buckets["amount_yi"], allow_int_rounding=True)
         elif unit_str in ("万", "万元"):
@@ -385,7 +393,10 @@ def verify_llm_numbers_against_payload(text: str, payload: dict[str, Any]) -> tu
             if _PRICE_CONTEXT_RE.search(prefix):
                 grounded = _matches_exact_rounded(val, decimals, buckets["price"], allow_int_rounding=True)
             elif _MULTIPLE_CONTEXT_RE.search(prefix):
-                grounded = _matches_exact_rounded(val, decimals, buckets["multiple"], allow_int_rounding=True)
+                grounded = _matches_exact_rounded(val, decimals, buckets["multiple"], allow_int_rounding=False) or (
+                    decimals == 0
+                    and _matches_exact_rounded(val, decimals, buckets["current_multiple"], allow_int_rounding=True)
+                )
             elif _PCT_CONTEXT_RE.search(prefix):
                 grounded = _matches_exact_rounded(val, decimals, buckets["pct"], allow_int_rounding=False)
             elif decimals == 0 and (0 <= val < 10 or 1990 <= val <= 2035):

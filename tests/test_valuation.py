@@ -690,6 +690,23 @@ def test_fact_checker_typed_buckets_block_cross_unit_and_random_1000_false_pass_
     false_pass_rate = false_passes / total
     assert false_pass_rate < 0.05, f"False pass rate {false_pass_rate:.2%} ({false_passes}/{total}) exceeded 5%!"
 
+    # 4. Dedicated integer-multiple check (5..80): ONLY current PE/PB allow int rounding -> false pass MUST be < 5%!
+    #    - "PE 24 倍" (current_multiple=24.20) MUST pass
+    #    - "44 倍" (near p50_multiple=43.61) and "18 倍" (near consensus implied_pe=18.26) MUST be flagged!
+    _, ok_cur_pe = verify_llm_numbers_against_payload("当前 PE 24 倍", full_payload)
+    assert ok_cur_pe == []
+    for bad_int_mult in ("历史中位 44 倍", "一致预期 18 倍", "估值 35 倍"):
+        _, bad_m = verify_llm_numbers_against_payload(bad_int_mult, full_payload)
+        assert len(bad_m) == 1, f"Expected `{bad_int_mult}` to be flagged, got {bad_m}"
+
+    int_mult_fp = 0
+    for _ in range(1000):
+        v_int = int(rng.integers(5, 81))
+        _, bad_m = verify_llm_numbers_against_payload(f"估值 {v_int} 倍", full_payload)
+        if not bad_m:
+            int_mult_fp += 1
+    assert int_mult_fp / 1000 < 0.05, f"Integer multiple false-pass {int_mult_fp}/1000 exceeded 5%!"
+
 
 def test_bps_jump_note_cyclical_keywords_market_cap_scope_and_roe_ttm(tmp_path: Path):
     from renovate.analytics.valuation import is_cyclical_industry
@@ -734,6 +751,7 @@ def test_bps_jump_note_cyclical_keywords_market_cap_scope_and_roe_ttm(tmp_path: 
     assert res.pb_anchor.applicability_label == "股本变动失真"
     assert res.primary_anchor_metric == "PE_TTM"
     assert "两个历史估值锚当前均不可靠" in res.anchor_applicability_summary
+    assert "另：注意" not in res.anchor_applicability_summary
     assert "BPS" in res.pb_anchor.applicability_note and "80.11" in res.pb_anchor.applicability_note
     assert "35.74" in res.pb_anchor.applicability_note
     assert res.total_market_cap_yi == 6268.72

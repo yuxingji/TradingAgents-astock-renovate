@@ -647,9 +647,6 @@ def build_valuation_analysis(
         else:
             app_summary = "当前 PE 与 PB 历史估值样本均受限，请结合财报基本面谨慎评估。"
 
-    if bps_jump_note:
-        app_summary = f"{app_summary} 另：{bps_jump_note}"
-
     # 3. Deterministic financial red flags
     red_flags = evaluate_financial_red_flags(periods, industry_name=industry_name)
 
