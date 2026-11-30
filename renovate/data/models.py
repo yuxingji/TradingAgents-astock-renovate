@@ -498,6 +498,7 @@ class SubstitutesResponse(BaseModel):
     concept_boards: list[str] = Field(default_factory=list)
     candidates_scanned: int = 0
     candidates_passed: int = 0
+    candidates_failed: int = 0
     min_corr_threshold: float = 0.65
     min_avg_amount_20d_yi: float = 1.0
     items: list[SubstituteCandidate] = Field(default_factory=list)

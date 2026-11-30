@@ -1,25 +1,31 @@
-"""Correlated lower-cost substitute finder (v0.3 Batch 5).
+"""Correlated lower-cost substitute finder (v0.3 Batch 5.5).
 
 Strict design invariants:
 1. NEVER receives, computes, or logs user account capital (lot affordability math runs
    entirely in the browser using `min_lot_shares`, `lot_step_shares`, `price`, `stop`,
    and `max_position_pct`).
-2. Candidate pool = Eastmoney industry boards ∪ precise concept boards ∪ matching liquid
-   A-share sector ETFs, each labeled with its exact source(s).
-3. Excludes ST stocks and illiquid names (requires 20-day avg daily amount >= 1.0 亿元).
-4. Hard correlation filter on back-adjusted (`hfq`) daily returns: BOTH `corr60 >= 0.65`
+2. Candidate pool = Eastmoney industry boards ∪ ALL precise concept boards ∪ matching
+   A-share sector ETFs, each labeled with its exact source(s). NEVER pre-filters by
+   today's intraday turnover (which breaks right after 9:30 open); relies strictly on
+   historical 20-day average daily turnover >= 1.0 亿元 from native `amount` (never hfq close * vol).
+3. Separate scan budgets for stocks and ETFs so ETFs never crowd out stocks. Passing ETFs
+   are deduplicated when pairwise 120d hfq return correlation >= 0.97 (keeping the highest
+   20d avg turnover), and capped at top 3 by `corr120`.
+4. Excludes ST stocks and enforces hard `hfq` correlation filter: BOTH `corr60 >= 0.65`
    AND `corr120 >= 0.65`.
 5. Computes conditional upside/downside beta (`up_beta` / `down_beta`) separately on
    target up days and target down days, flagging asymmetric laggards as `"跌多涨少"`.
 6. Runs the exact same deterministic CYQ + risk engine (`warning_engine`) on every
-   passing candidate so structural traps (e.g. sitting right below a resistance wall)
-   are exposed immediately.
-7. NEVER emits "推荐" wording or fabricated win rates.
+   passing candidate; reports `candidates_failed` explicitly in `data_warnings`.
+7. Caches full unfiltered result by `(code, as_of_date)` with market-aware TTL
+   (10 min intraday, until next trading day 09:15 after close/weekends, 24h historical).
+8. NEVER emits "推荐" wording or fabricated win rates.
 """
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta
 import logging
 import re
 from typing import Any, Literal
@@ -31,7 +37,8 @@ from renovate.analytics.cyq import compute_multi_timeframe_cyq
 from renovate.analytics.market_weather import build_market_weather
 from renovate.analytics.radar import is_a_share_stock_code, is_st_stock
 from renovate.analytics.warning_engine import evaluate_risk_dashboard
-from renovate.data.client import AShareDataClient, parse_as_of_date
+from renovate.config import MARKET_TZ
+from renovate.data.client import AShareDataClient, is_historical_date, parse_as_of_date
 from renovate.data.models import MarketWeather, StockExtras, SubstituteCandidate, SubstitutesResponse
 
 logger = logging.getLogger(__name__)
@@ -114,13 +121,41 @@ def _is_sector_etf_code(code: str) -> bool:
     return c.isdigit() and len(c) == 6 and c.startswith(("51", "56", "58", "15"))
 
 
+def _compute_cache_ttl(is_hist: bool, now: datetime | None = None) -> int:
+    """Compute market-aware cache TTL in seconds.
+
+    - Historical replay: 24h (86400s).
+    - Live during A-share trading hours (Mon–Fri 09:15–15:05 Beijing time): 10m (600s).
+    - After close or weekend/pre-open: valid until next weekday 09:15 Beijing time.
+    """
+    if is_hist:
+        return 3600 * 24
+
+    cur = now or datetime.now(MARKET_TZ)
+    wd = cur.weekday()
+    hhmm = cur.hour * 100 + cur.minute
+    if wd < 5 and 915 <= hhmm < 1505:
+        return 600
+
+    # Find next weekday 09:15
+    target = cur.replace(hour=9, minute=15, second=0, microsecond=0)
+    if wd < 5 and hhmm < 915:
+        pass  # today 09:15
+    else:
+        target = target + timedelta(days=1)
+        while target.weekday() >= 5:
+            target = target + timedelta(days=1)
+    secs = int((target - cur).total_seconds())
+    return max(600, min(secs, 3600 * 72))
+
+
 def match_sector_etfs(
     industry_names: list[str],
     concept_names: list[str],
     etf_pool: list[dict[str, Any]],
-    max_matches: int = 8,
+    max_matches: int = 12,
 ) -> list[tuple[dict[str, Any], str]]:
-    """Match liquid A-share sector ETFs against a stock's industry and precise concept names."""
+    """Match A-share sector ETFs against ALL industry & precise concept names (no intraday amount cutoff)."""
     keywords: list[str] = []
     seen_kw: set[str] = set()
 
@@ -130,7 +165,7 @@ def match_sector_etfs(
             seen_kw.add(k)
             keywords.append(k)
 
-    for raw in industry_names + concept_names[:6]:
+    for raw in industry_names + concept_names:
         cleaned = re.sub(r"(概念|板块|行业|及器件|开采|制造|服务|设备)$", "", raw).strip()
         _add_kw(raw)
         if cleaned:
@@ -151,8 +186,6 @@ def match_sector_etfs(
             continue
         if code.startswith(("511", "513")):  # money-market / QDII
             continue
-        if float(etf.get("amount_yi") or 0.0) < 0.4:
-            continue
         for kw in keywords:
             if kw in name:
                 seen_codes.add(code)
@@ -168,12 +201,7 @@ def compute_corr_and_asymmetric_beta(
     cand_hfq_df: pd.DataFrame,
     min_overlap: int = 120,
 ) -> dict[str, Any] | None:
-    """Compute 60d/120d Pearson correlations and conditional up/down beta on aligned hfq returns.
-
-    Uses strictly date-aligned back-adjusted (`hfq`) daily percentage returns.
-    `up_beta` is the through-the-origin OLS slope on days where target return > 0;
-    `down_beta` is the through-the-origin OLS slope on days where target return < 0.
-    """
+    """Compute 60d/120d Pearson correlations and conditional up/down beta on aligned hfq returns."""
     if target_hfq_df is None or cand_hfq_df is None or len(target_hfq_df) < min_overlap + 1 or len(cand_hfq_df) < min_overlap + 1:
         return None
 
@@ -230,18 +258,103 @@ def compute_corr_and_asymmetric_beta(
     }
 
 
-def _avg_amount_20d_yi(df: pd.DataFrame) -> float:
-    """Compute 20-day average daily turnover amount in 亿元 (fallback to close*vol*100 if amount missing)."""
-    if df is None or df.empty:
-        return 0.0
-    tail = df.tail(20)
-    if "amount" in tail.columns:
+def _pairwise_corr120(df_a: pd.DataFrame, df_b: pd.DataFrame) -> float | None:
+    """Compute 120d Pearson correlation between two hfq dataframes for ETF deduplication."""
+    if df_a is None or df_b is None or len(df_a) < 60 or len(df_b) < 60:
+        return None
+    a = df_a[["date", "close"]].drop_duplicates(subset=["date"], keep="last").sort_values("date").copy()
+    b = df_b[["date", "close"]].drop_duplicates(subset=["date"], keep="last").sort_values("date").copy()
+    a["ra"] = a["close"].astype(float).pct_change()
+    b["rb"] = b["close"].astype(float).pct_change()
+    m = pd.merge(a[["date", "ra"]], b[["date", "rb"]], on="date", how="inner").dropna()
+    m = m[np.isfinite(m["ra"]) & np.isfinite(m["rb"])]
+    if len(m) < 60:
+        return None
+    ra = m["ra"].to_numpy(dtype=np.float64)[-120:]
+    rb = m["rb"].to_numpy(dtype=np.float64)[-120:]
+    if np.std(ra) < 1e-12 or np.std(rb) < 1e-12:
+        return None
+    val = float(np.corrcoef(ra, rb)[0, 1])
+    return val if np.isfinite(val) else None
+
+
+def deduplicate_sector_etfs(
+    etf_items: list[SubstituteCandidate],
+    hfq_by_code: dict[str, pd.DataFrame],
+    dup_corr_threshold: float = 0.97,
+    max_etfs: int = 3,
+) -> list[SubstituteCandidate]:
+    """Deduplicate near-identical ETFs (pairwise corr >= 0.97 -> keep highest 20d turnover), then cap at top 3 by corr120."""
+    if not etf_items:
+        return []
+    # Sort by 20d avg turnover descending so greedy selection always keeps the most liquid ETF in each cluster
+    by_liq = sorted(etf_items, key=lambda x: x.avg_amount_20d_yi, reverse=True)
+    kept: list[SubstituteCandidate] = []
+    for cand in by_liq:
+        df_c = hfq_by_code.get(cand.code)
+        is_dup = False
+        for existing in kept:
+            df_e = hfq_by_code.get(existing.code)
+            pc = _pairwise_corr120(df_c, df_e)
+            if pc is not None and pc >= dup_corr_threshold:
+                is_dup = True
+                break
+        if not is_dup:
+            kept.append(cand)
+
+    # Finally retain at most `max_etfs` ranked by corr120 descending
+    kept.sort(key=lambda x: (x.corr120, x.corr60), reverse=True)
+    return kept[:max_etfs]
+
+
+def _avg_amount_20d_yi(df: pd.DataFrame, qfq_df: pd.DataFrame | None = None) -> float:
+    """Compute 20-day average daily turnover amount in 亿元 strictly from native `amount` (never hfq close * vol).
+
+    If `df` lacks native `amount` and `qfq_df` is supplied, checks `qfq_df`'s native `amount`
+    (or unadjusted/qfq close * vol * 100 as a last resort when qfq close is positive).
+    Returns 0.0 when no reliable turnover amount is available so illiquid/unverifiable items fail safely.
+    """
+    for src in (df, qfq_df):
+        if src is None or src.empty or "amount" not in src.columns:
+            continue
+        tail = src.tail(20)
         amt_s = tail["amount"].astype(float)
         if float((amt_s > 0).mean()) >= 0.5:
             return round(float(amt_s.mean()) / 1e8, 2)
-    # Fallback estimate from close * volume (volume is in 手 = 100 shares)
-    est = tail["close"].astype(float) * tail["volume"].astype(float) * 100.0
-    return round(float(est.mean()) / 1e8, 2)
+
+    # Only use qfq (never hfq!) close * volume if native amount was unavailable
+    if qfq_df is not None and not qfq_df.empty:
+        tail = qfq_df.tail(20)
+        closes = tail["close"].astype(float)
+        if float((closes > 0).all()):
+            est = closes * tail["volume"].astype(float) * 100.0
+            return round(float(est.mean()) / 1e8, 2)
+
+    return 0.0
+
+
+def _apply_view_filters(
+    resp: SubstitutesResponse,
+    only_cheaper: bool,
+    sort_by: Literal["corr120", "min_lot_cost", "risk_reward"],
+    limit: int,
+) -> SubstitutesResponse:
+    items = list(resp.items)
+    if only_cheaper:
+        items = [x for x in items if x.min_lot_cost_yuan < resp.target_min_lot_cost_yuan]
+    if sort_by == "min_lot_cost":
+        items.sort(key=lambda x: (x.min_lot_cost_yuan, -x.corr120))
+    elif sort_by == "risk_reward":
+        items.sort(
+            key=lambda x: (
+                x.risk_reward_ratio if x.risk_reward_ratio is not None else -1.0,
+                x.corr120,
+            ),
+            reverse=True,
+        )
+    else:
+        items.sort(key=lambda x: (x.corr120, x.corr60), reverse=True)
+    return resp.model_copy(update={"items": items[:limit]})
 
 
 def build_substitutes(
@@ -253,12 +366,25 @@ def build_substitutes(
     only_cheaper: bool = False,
     min_corr: float = 0.65,
     min_avg_amount_20d_yi: float = 1.0,
-    max_candidates_scan: int = 40,
+    max_stock_scan: int = 40,
+    max_etf_scan: int = 12,
 ) -> SubstitutesResponse:
     """Build correlated substitute candidates for `ticker` without touching account capital."""
     cutoff = parse_as_of_date(as_of_date)
+    hist = is_historical_date(cutoff)
     code, resolved_name = client.resolve_ticker(ticker)
+
+    # Check market-aware response cache by (code, as_of_date)
+    cache_obj = getattr(client, "cache", None)
+    cache_key = f"substitutes_v2:{code}:{cutoff if hist else 'latest'}"
+    if cache_obj is not None:
+        cached = cache_obj.get(cache_key)
+        if cached is not None:
+            return _apply_view_filters(SubstitutesResponse(**cached), only_cheaper, sort_by, limit)
+
     warnings: list[str] = []
+    if hist:
+        warnings.append("候选池为当前成分（行业/概念成分、ST 状态与 ETF 列表），历史复盘存在幸存者偏差")
 
     target_qfq, _ = client.fetch_daily_kline(code=code, as_of_date=cutoff, years=2, adjust="qfq")
     target_hfq, _ = client.fetch_daily_kline(code=code, as_of_date=cutoff, years=2, adjust="hfq")
@@ -273,24 +399,33 @@ def build_substitutes(
 
     weather: MarketWeather = build_market_weather(client, as_of_date=cutoff)
 
-    # 1. Gather candidate pool: Eastmoney industry boards ∪ precise concept boards ∪ matching sector ETFs
+    # 1. Gather candidate pool: industry boards ∪ ALL precise concept boards ∪ matching sector ETFs
+    # NO intraday turnover threshold here (otherwise early morning 9:35 drops everything!).
     ind_boards, con_boards = client.fetch_stock_boards(code)
     industry_names = [b["name"] for b in ind_boards]
     concept_names = [b["name"] for b in con_boards]
 
-    # Map candidate code -> {"code", "name", "asset_type", "sources", "amount_yi", "board_hits"}
-    pool_map: dict[str, dict[str, Any]] = {}
+    stock_pool: dict[str, dict[str, Any]] = {}
+    etf_pool_map: dict[str, dict[str, Any]] = {}
 
-    def _register(cand_code: str, cand_name: str, asset_type: Literal["stock", "etf"], source_label: str, amt_yi: float) -> None:
+    def _register(
+        cand_code: str,
+        cand_name: str,
+        asset_type: Literal["stock", "etf"],
+        source_label: str,
+        amt_yi: float,
+    ) -> None:
         if cand_code == code:
             return
         if asset_type == "stock":
             if not is_a_share_stock_code(cand_code) or is_st_stock(cand_name):
                 return
-        if amt_yi < 0.4:
-            return
-        if cand_code not in pool_map:
-            pool_map[cand_code] = {
+            target_map = stock_pool
+        else:
+            target_map = etf_pool_map
+
+        if cand_code not in target_map:
+            target_map[cand_code] = {
                 "code": cand_code,
                 "name": cand_name,
                 "asset_type": asset_type,
@@ -299,75 +434,83 @@ def build_substitutes(
                 "board_hits": 1,
             }
         else:
-            if source_label not in pool_map[cand_code]["sources"]:
-                pool_map[cand_code]["sources"].append(source_label)
-            pool_map[cand_code]["board_hits"] += 1
-            pool_map[cand_code]["amount_yi"] = max(pool_map[cand_code]["amount_yi"], amt_yi)
+            if source_label not in target_map[cand_code]["sources"]:
+                target_map[cand_code]["sources"].append(source_label)
+            target_map[cand_code]["board_hits"] += 1
+            target_map[cand_code]["amount_yi"] = max(target_map[cand_code]["amount_yi"], amt_yi)
 
-    # Prioritize sub-industry boards (rank 2 & 3 first, then rank 1)
+    # Industry boards (prioritize sub-industry rank 2 & 3 first)
     ordered_ind = ind_boards[1:] + ind_boards[:1] if len(ind_boards) >= 2 else ind_boards
     for b in ordered_ind[:2]:
-        for m in client.fetch_board_members_lite(b["code"], limit=80):
+        for m in client.fetch_board_members_lite(b["code"], limit=60):
             _register(m["code"], m["name"], "stock", f"行业:{b['name']}", float(m.get("amount_yi") or 0.0))
 
-    # Precise concept boards (up to 6)
-    for b in con_boards[:6]:
-        for m in client.fetch_board_members_lite(b["code"], limit=80):
+    # ALL precise concept boards (do NOT truncate at [:6] — e.g. CPO概念 ranks 7th on 中际旭创!)
+    for b in con_boards:
+        for m in client.fetch_board_members_lite(b["code"], limit=35):
             _register(m["code"], m["name"], "stock", f"概念:{b['name']}", float(m.get("amount_yi") or 0.0))
 
-    # Matching liquid A-share sector ETFs
-    etf_list = client.fetch_liquid_sector_etfs(max_pages=3)
-    for etf, src_label in match_sector_etfs(industry_names, concept_names, etf_list, max_matches=8):
+    # Matching A-share sector ETFs (separate budget so ETFs never displace stocks!)
+    etf_list = client.fetch_liquid_sector_etfs(max_pages=4)
+    for etf, src_label in match_sector_etfs(industry_names, concept_names, etf_list, max_matches=max_etf_scan):
         _register(etf["code"], etf["name"], "etf", src_label, float(etf.get("amount_yi") or 0.0))
 
-    if not pool_map:
+    if not stock_pool and not etf_pool_map:
         warnings.append("未能拉取到所属行业/概念成分股或行业ETF，候选池为空")
 
-    # Rank candidates for K-line scanning: ETFs first, then multi-board overlaps & highest liquidity
-    all_cands = list(pool_map.values())
-    all_cands.sort(
-        key=lambda x: (
-            1 if x["asset_type"] == "etf" else 0,
-            x["board_hits"],
-            x["amount_yi"],
-        ),
+    # Separate scan budgets: up to `max_stock_scan` stocks + up to `max_etf_scan` ETFs
+    stock_cands = sorted(
+        stock_pool.values(),
+        key=lambda x: (x["board_hits"], x["amount_yi"]),
         reverse=True,
-    )
-    to_scan = all_cands[:max_candidates_scan]
+    )[:max_stock_scan]
+    etf_cands = sorted(
+        etf_pool_map.values(),
+        key=lambda x: x["amount_yi"],
+        reverse=True,
+    )[:max_etf_scan]
+    to_scan = stock_cands + etf_cands
 
-    # 2. Evaluate correlation + liquidity + full deterministic risk engine in parallel
-    def _eval_one(meta: dict[str, Any]) -> SubstituteCandidate | None:
+    # 2. Evaluate correlation + 20d avg turnover + full deterministic risk engine in parallel
+    def _eval_one(
+        meta: dict[str, Any],
+    ) -> tuple[Literal["ok", "filtered", "failed"], SubstituteCandidate | None, pd.DataFrame | None]:
         c_code = meta["code"]
         c_name = meta["name"]
         a_type: Literal["stock", "etf"] = meta["asset_type"]
         try:
             c_hfq, _ = client.fetch_daily_kline(code=c_code, as_of_date=cutoff, years=2, adjust="hfq")
-            if c_hfq is None or len(c_hfq) < 121:
-                return None
+            if c_hfq is None or c_hfq.empty:
+                return "failed", None, None
+            if len(c_hfq) < 121:
+                return "filtered", None, None
 
+            # Quick native-amount liquidity check first (if native amount present on hfq)
             avg_amt_20d = _avg_amount_20d_yi(c_hfq)
-            if avg_amt_20d < min_avg_amount_20d_yi:
-                return None
+            if avg_amt_20d > 0 and avg_amt_20d < min_avg_amount_20d_yi:
+                return "filtered", None, None
 
             stats = compute_corr_and_asymmetric_beta(target_hfq, c_hfq, min_overlap=120)
-            if stats is None:
-                return None
-            if stats["corr60"] < min_corr or stats["corr120"] < min_corr:
-                return None
+            if stats is None or stats["corr60"] < min_corr or stats["corr120"] < min_corr:
+                return "filtered", None, None
 
-            # Fetch 3y qfq K-line for full CYQ + warning_engine evaluation
+            # Fetch 3y qfq K-line for full CYQ + warning_engine + fallback native/qfq turnover verification
             c_qfq, est_turn = client.fetch_daily_kline(code=c_code, as_of_date=cutoff, years=3, adjust="qfq")
-            if c_qfq is None or len(c_qfq) < 60:
-                return None
+            if c_qfq is None or c_qfq.empty:
+                return "failed", None, None
+            if len(c_qfq) < 60:
+                return "filtered", None, None
+
+            if avg_amt_20d <= 0:
+                avg_amt_20d = _avg_amount_20d_yi(c_hfq, qfq_df=c_qfq)
+            if avg_amt_20d < min_avg_amount_20d_yi:
+                return "filtered", None, None
 
             c_price = round(float(c_qfq.iloc[-1]["close"]), 3 if a_type == "etf" else 2)
             c_chg = round(float(c_qfq.iloc[-1].get("pct_chg", 0.0)), 2)
             min_lot, step_lot = lot_rules_for_code(c_code, a_type)
             lot_cost = round(c_price * min_lot, 2)
-            if only_cheaper and lot_cost >= t_lot_cost:
-                return None
 
-            # Verify exact date alignment before running hfq pattern check inside warning_engine
             qfq_last = str(c_qfq.iloc[-1]["date"])[:10]
             hfq_last = str(c_hfq.iloc[-1]["date"])[:10]
             pat_df = c_hfq if qfq_last == hfq_last else None
@@ -387,7 +530,7 @@ def build_substitutes(
             b_name, b_lim = asset_board_info(c_code, c_name, a_type)
             rr = risk.risk_reward
             ps = risk.position_sizing
-            return SubstituteCandidate(
+            cand_item = SubstituteCandidate(
                 code=c_code,
                 name=c_name,
                 asset_type=a_type,
@@ -416,33 +559,40 @@ def build_substitutes(
                 structure_label=risk.pullback_vs_breakdown.verdict_label,
                 overall_light=risk.overall_light,
             )
+            return "ok", cand_item, c_hfq
         except Exception as exc:
-            logger.debug("Substitute eval skipped for %s: %s", c_code, exc)
-            return None
+            logger.warning("Substitute eval failed for %s: %s", c_code, exc)
+            return "failed", None, None
 
-    passed: list[SubstituteCandidate] = []
+    passed_stocks: list[SubstituteCandidate] = []
+    passed_etfs: list[SubstituteCandidate] = []
+    etf_hfq_map: dict[str, pd.DataFrame] = {}
+    failed_count = 0
+
     if to_scan:
         with ThreadPoolExecutor(max_workers=min(8, len(to_scan))) as pool:
             futs = [pool.submit(_eval_one, meta) for meta in to_scan]
             for fut in as_completed(futs):
-                item = fut.result()
-                if item is not None:
-                    passed.append(item)
+                status, item, df_hfq = fut.result()
+                if status == "failed":
+                    failed_count += 1
+                elif status == "ok" and item is not None:
+                    if item.asset_type == "etf":
+                        passed_etfs.append(item)
+                        if df_hfq is not None:
+                            etf_hfq_map[item.code] = df_hfq
+                    else:
+                        passed_stocks.append(item)
 
-    if sort_by == "min_lot_cost":
-        passed.sort(key=lambda x: (x.min_lot_cost_yuan, -x.corr120))
-    elif sort_by == "risk_reward":
-        passed.sort(
-            key=lambda x: (
-                x.risk_reward_ratio if x.risk_reward_ratio is not None else -1.0,
-                x.corr120,
-            ),
-            reverse=True,
-        )
-    else:
-        passed.sort(key=lambda x: (x.corr120, x.corr60), reverse=True)
+    if failed_count > 0:
+        warnings.append(f"{len(to_scan)} 只候选中 {failed_count} 只因行情获取失败未评估")
 
-    return SubstitutesResponse(
+    # Deduplicate near-identical ETFs (pairwise corr >= 0.97 -> keep highest 20d turnover) and cap at top 3
+    dedup_etfs = deduplicate_sector_etfs(passed_etfs, etf_hfq_map, dup_corr_threshold=0.97, max_etfs=3)
+    combined = passed_stocks + dedup_etfs
+    combined.sort(key=lambda x: (x.corr120, x.corr60), reverse=True)
+
+    full_resp = SubstitutesResponse(
         code=code,
         name=resolved_name,
         as_of_date=actual_date,
@@ -451,11 +601,18 @@ def build_substitutes(
         target_lot_step_shares=t_step_lot,
         target_min_lot_cost_yuan=t_lot_cost,
         industry_boards=industry_names,
-        concept_boards=concept_names[:8],
+        concept_boards=concept_names,
         candidates_scanned=len(to_scan),
-        candidates_passed=len(passed),
+        candidates_passed=len(combined),
+        candidates_failed=failed_count,
         min_corr_threshold=min_corr,
         min_avg_amount_20d_yi=min_avg_amount_20d_yi,
-        items=passed[:limit],
+        items=combined,
         data_warnings=warnings,
     )
+
+    if cache_obj is not None:
+        ttl = _compute_cache_ttl(hist)
+        cache_obj.set(cache_key, full_resp.model_dump(), ttl_seconds=ttl)
+
+    return _apply_view_filters(full_resp, only_cheaper, sort_by, limit)

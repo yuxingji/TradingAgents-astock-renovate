@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 import re
 
@@ -10,13 +11,17 @@ import pandas as pd
 from fastapi.testclient import TestClient
 
 from renovate.analytics.substitutes import (
+    _avg_amount_20d_yi,
+    _compute_cache_ttl,
     compute_corr_and_asymmetric_beta,
+    deduplicate_sector_etfs,
     lot_rules_for_code,
     match_sector_etfs,
 )
 from renovate.api.app import create_app
-from renovate.config import AppConfig
-from renovate.data.models import QuoteSnapshot, StockExtras
+from renovate.config import AppConfig, MARKET_TZ
+from renovate.data.cache import SqliteTTLCache
+from renovate.data.models import QuoteSnapshot, StockExtras, SubstituteCandidate
 from renovate.storage.journal import PaperTradeJournal
 
 
@@ -179,3 +184,176 @@ def test_api_substitutes_filters_st_illiquid_uncorrelated_and_runs_risk_engine(t
     assert "推荐" not in raw_txt
     emoji_re = re.compile(r"[\U0001F000-\U0001FAFF\u2300-\u23FF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]")
     assert not emoji_re.search(raw_txt)
+
+
+def test_avg_amount_20d_never_multiplies_hfq_price_by_volume():
+    # Simulate an hfq dataframe with inflated close (1500.0) and NO native `amount` column
+    df_hfq_no_amt = pd.DataFrame(
+        {
+            "date": [f"2026-01-{d:02d}" for d in range(1, 21)],
+            "close": [1500.0] * 20,
+            "volume": [10000.0] * 20,  # if multiplied by hfq close, would falsely look like 15 亿元!
+        }
+    )
+    assert _avg_amount_20d_yi(df_hfq_no_amt) == 0.0
+
+    # With a qfq dataframe (real price 50.0, vol 10000 hands -> 50 * 10000 * 100 = 0.5 亿元), fallback works safely
+    df_qfq_no_amt = pd.DataFrame(
+        {
+            "date": [f"2026-01-{d:02d}" for d in range(1, 21)],
+            "close": [50.0] * 20,
+            "volume": [10000.0] * 20,
+        }
+    )
+    assert _avg_amount_20d_yi(df_hfq_no_amt, qfq_df=df_qfq_no_amt) == 0.5
+
+    # Native `amount` always wins
+    df_hfq_with_amt = df_hfq_no_amt.copy()
+    df_hfq_with_amt["amount"] = [2.35e8] * 20
+    assert _avg_amount_20d_yi(df_hfq_with_amt, qfq_df=df_qfq_no_amt) == 2.35
+
+
+def test_deduplicate_sector_etfs_keeps_highest_turnover_and_caps_at_three():
+    rng = np.random.default_rng(123)
+    base = rng.normal(0.001, 0.02, size=140)
+    # Cluster 1: 3 near-identical semiconductor ETFs (pairwise corr > 0.99), different 20d avg turnover
+    e1 = _make_series_df(base + rng.normal(0.0, 0.0005, size=140), start_price=1.2, avg_amt_yi=3.0)
+    e2 = _make_series_df(base + rng.normal(0.0, 0.0005, size=140), start_price=1.5, avg_amt_yi=18.0)  # most liquid!
+    e3 = _make_series_df(base + rng.normal(0.0, 0.0005, size=140), start_price=0.9, avg_amt_yi=7.0)
+    # Distinct clusters 2, 3, 4 (independent noise so pairwise corr < 0.90)
+    e4 = _make_series_df(rng.normal(0.001, 0.02, size=140), start_price=1.1, avg_amt_yi=5.0)
+    e5 = _make_series_df(rng.normal(0.001, 0.02, size=140), start_price=1.3, avg_amt_yi=4.0)
+    e6 = _make_series_df(rng.normal(0.001, 0.02, size=140), start_price=1.4, avg_amt_yi=2.0)
+
+    def _cand(code: str, corr120: float, amt: float) -> SubstituteCandidate:
+        return SubstituteCandidate(
+            code=code,
+            name=f"ETF{code}",
+            asset_type="etf",
+            board_name="行业ETF",
+            board_limit_pct=10,
+            sources=["行业ETF:半导体"],
+            price=1.2,
+            change_pct=0.5,
+            avg_amount_20d_yi=amt,
+            min_lot_shares=100,
+            lot_step_shares=100,
+            min_lot_cost_yuan=120.0,
+            overlap_days=140,
+            corr60=corr120,
+            corr120=corr120,
+            structure_verdict="pullback",
+            structure_label="回踩支撑",
+            overall_light="green",
+        )
+
+    items = [
+        _cand("512481", 0.89, 3.0),
+        _cand("512480", 0.88, 18.0),  # highest liquidity in cluster 1 -> MUST be kept!
+        _cand("512482", 0.90, 7.0),
+        _cand("159801", 0.86, 5.0),
+        _cand("159802", 0.84, 4.0),
+        _cand("159803", 0.78, 2.0),  # 4th unique cluster -> dropped by max_etfs=3 cap!
+    ]
+    hfq_map = {
+        "512481": e1,
+        "512480": e2,
+        "512482": e3,
+        "159801": e4,
+        "159802": e5,
+        "159803": e6,
+    }
+    dedup = deduplicate_sector_etfs(items, hfq_map, dup_corr_threshold=0.97, max_etfs=3)
+    codes = [x.code for x in dedup]
+    assert codes == ["512480", "159801", "159802"]
+
+
+def test_compute_cache_ttl_is_market_aware():
+    # Historical date -> 24h
+    assert _compute_cache_ttl(True) == 86400
+    # Intraday Wednesday 10:30 Beijing time -> 10m (600s)
+    intraday = datetime(2026, 11, 25, 10, 30, tzinfo=MARKET_TZ)
+    assert _compute_cache_ttl(False, now=intraday) == 600
+    # After close Wednesday 16:00 -> valid until Thursday 09:15 (17h15m = 62100s)
+    after_close = datetime(2026, 11, 25, 16, 0, tzinfo=MARKET_TZ)
+    assert _compute_cache_ttl(False, now=after_close) == 17 * 3600 + 15 * 60
+    # Friday 16:00 -> valid until Monday 09:15 (65h15m = 234900s)
+    fri_close = datetime(2026, 11, 27, 16, 0, tzinfo=MARKET_TZ)
+    assert _compute_cache_ttl(False, now=fri_close) == (65 * 3600 + 15 * 60)
+
+
+def test_batch55_review_fixes_zero_intraday_7th_concept_failures_replay_and_cache(tmp_path: Path):
+    rng = np.random.default_rng(99)
+    r_target = rng.normal(0.001, 0.03, size=150)
+    r_cpo7 = r_target * 0.90 + rng.normal(0.0, 0.005, size=150)
+    r_etf = r_target * 0.75 + rng.normal(0.0, 0.006, size=150)
+
+    dfs = {
+        "300308": _make_series_df(r_target, start_price=500.0, avg_amt_yi=120.0, start="2026-02-01"),
+        "300502": _make_series_df(r_cpo7, start_price=120.0, avg_amt_yi=40.0, start="2026-02-01"),
+        "515880": _make_series_df(r_etf, start_price=1.5, avg_amt_yi=10.0, start="2026-02-01"),
+    }
+    cache = SqliteTTLCache(tmp_path / "sub_cache.sqlite3")
+    fetch_calls = {"count": 0}
+
+    class _Batch55StubClient:
+        def __init__(self):
+            self.cache = cache
+
+        def resolve_ticker(self, user_input: str):
+            return "300308", "中际旭创"
+
+        def fetch_quote(self, code: str, as_of_date: str | None = None):
+            return QuoteSnapshot(code=code, name=code, price=500.0)
+
+        def fetch_market_breadth_snapshot(self):
+            return {"advancing": 2500, "declining": 2200, "flat": 100, "total_amount_yi": 11000.0, "index_amounts_yi": {}}
+
+        def fetch_daily_kline(self, code: str, as_of_date: str | None = None, years: int = 2, **kwargs):
+            fetch_calls["count"] += 1
+            if kwargs.get("is_index"):
+                return _make_series_df(np.full(150, 0.001), start_price=3800.0, avg_amt_yi=3000.0, start="2026-02-01"), False
+            if code == "300394":
+                raise RuntimeError("simulated upstream 502")
+            return dfs[code].copy(), False
+
+        def fetch_stock_boards(self, code: str):
+            # 7 precise concept boards; CPO概念 is 7th (index 6) -> MUST NOT be truncated!
+            concepts = [
+                {"code": f"BK100{i}", "name": f"概念{i}"} for i in range(1, 7)
+            ] + [{"code": "BK1128", "name": "CPO概念"}]
+            return ([{"code": "BK0448", "name": "通信设备"}], concepts)
+
+        def fetch_board_members_lite(self, board_code: str, limit: int = 100):
+            # Simulate 9:35 AM early session: intraday amount_yi = 0.0!
+            if board_code == "BK1128":
+                return [
+                    {"code": "300502", "name": "新易盛", "price": 120.0, "amount_yi": 0.0},
+                    {"code": "300394", "name": "天孚通信", "price": 90.0, "amount_yi": 0.0},  # will fail fetch
+                ]
+            return []
+
+        def fetch_liquid_sector_etfs(self, max_pages: int = 4):
+            return [{"code": "515880", "name": "通信ETF", "price": 1.5, "amount_yi": 0.0}]
+
+    cfg = AppConfig(cache_db_path=tmp_path / "c.sqlite3", journal_db_path=tmp_path / "j.sqlite3")
+    app = create_app(config=cfg, data_client=_Batch55StubClient(), journal=PaperTradeJournal(cfg.journal_db_path))  # type: ignore[arg-type]
+    tc = TestClient(app)
+
+    # Historical replay date -> verifies survivorship warning, 7th concept board, zero intraday amount, failure reporting
+    r1 = tc.get("/api/substitutes?ticker=300308&as_of_date=2026-08-20")
+    assert r1.status_code == 200
+    body1 = r1.json()
+    codes1 = [it["code"] for it in body1["items"]]
+    assert "300502" in codes1  # from 7th concept board (CPO概念) with 0.0 intraday amount!
+    assert "515880" in codes1  # ETF with 0.0 intraday amount!
+    assert body1["candidates_failed"] == 1
+    assert any("因行情获取失败未评估" in w for w in body1["data_warnings"])
+    assert any("幸存者偏差" in w for w in body1["data_warnings"])
+
+    # Second call with different sort_by MUST hit response cache (0 extra fetch_daily_kline calls!)
+    calls_after_first = fetch_calls["count"]
+    r2 = tc.get("/api/substitutes?ticker=300308&as_of_date=2026-08-20&sort_by=min_lot_cost")
+    assert r2.status_code == 200
+    assert fetch_calls["count"] == calls_after_first
+    assert r2.json()["items"][0]["code"] == "515880"  # cheapest lot first!

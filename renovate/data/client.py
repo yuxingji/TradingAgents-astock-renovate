@@ -1421,7 +1421,7 @@ class AShareDataClient:
                             "turnover_pct": round(self._safe_float(item.get("f8")), 2),
                         }
                     )
-                if len(diff) < 100 or (rows and rows[-1]["amount_yi"] < 0.3):
+                if len(diff) < 100:
                     break
             except Exception as exc:
                 logger.warning("Liquid ETF list page %d failed: %s", page, exc)
