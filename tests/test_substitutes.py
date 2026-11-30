@@ -1,0 +1,181 @@
+"""Unit & API tests for Batch 5 correlated substitutes finder."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import re
+
+import numpy as np
+import pandas as pd
+from fastapi.testclient import TestClient
+
+from renovate.analytics.substitutes import (
+    compute_corr_and_asymmetric_beta,
+    lot_rules_for_code,
+    match_sector_etfs,
+)
+from renovate.api.app import create_app
+from renovate.config import AppConfig
+from renovate.data.models import QuoteSnapshot, StockExtras
+from renovate.storage.journal import PaperTradeJournal
+
+
+def _make_series_df(rets: np.ndarray, start_price: float = 100.0, avg_amt_yi: float = 5.0, start: str = "2025-05-01") -> pd.DataFrame:
+    dates = pd.bdate_range(start, periods=len(rets) + 1)
+    closes = [start_price]
+    for r in rets:
+        closes.append(max(1.0, closes[-1] * (1.0 + float(r))))
+    rows = []
+    for i, c in enumerate(closes):
+        prev = closes[i - 1] if i > 0 else c
+        amt_yuan = avg_amt_yi * 1e8
+        vol_hands = amt_yuan / max(c * 100.0, 1.0)
+        rows.append(
+            {
+                "date": dates[i].strftime("%Y-%m-%d"),
+                "open": round(prev, 2),
+                "high": round(max(prev, c) * 1.015, 2),
+                "low": round(min(prev, c) * 0.985, 2),
+                "close": round(c, 2),
+                "volume": round(vol_hands, 1),
+                "amount": round(amt_yuan, 2),
+                "pct_chg": round((c / prev - 1.0) * 100.0, 2) if i > 0 else 0.0,
+                "turnover_pct": 2.5,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def test_official_a_share_lot_rules_by_board():
+    assert lot_rules_for_code("688981", "stock") == (200, 1)  # 科创板: 200起、1股递增
+    assert lot_rules_for_code("689009", "stock") == (200, 1)
+    assert lot_rules_for_code("920001", "stock") == (100, 1)  # 北交所: 100起、1股递增
+    assert lot_rules_for_code("830799", "stock") == (100, 1)
+    assert lot_rules_for_code("300308", "stock") == (100, 100)  # 创业板: 100起、100递增
+    assert lot_rules_for_code("600519", "stock") == (100, 100)  # 主板: 100起、100递增
+    assert lot_rules_for_code("515880", "etf") == (100, 100)  # ETF: 100起、100递增
+
+
+def test_corr_and_asymmetric_beta_flags_down_heavy_laggard():
+    rng = np.random.default_rng(42)
+    r_target = rng.normal(0.0, 0.03, size=140)
+    # Candidate rises 0.5x on target up days, falls 1.2x on target down days -> clear "跌多涨少"!
+    r_lag = np.where(r_target > 0, r_target * 0.50, r_target * 1.20) + rng.normal(0.0, 0.002, size=140)
+
+    df_t = _make_series_df(r_target, start_price=500.0)
+    df_c = _make_series_df(r_lag, start_price=30.0)
+    stats = compute_corr_and_asymmetric_beta(df_t, df_c, min_overlap=120)
+    assert stats is not None
+    assert stats["corr60"] >= 0.90
+    assert stats["corr120"] >= 0.90
+    assert stats["up_beta"] is not None and 0.40 <= stats["up_beta"] <= 0.60
+    assert stats["down_beta"] is not None and 1.10 <= stats["down_beta"] <= 1.30
+    assert stats["beta_flag"] == "跌多涨少"
+
+
+def test_match_sector_etfs_excludes_money_market_qdii_and_broad_indices():
+    etf_pool = [
+        {"code": "511880", "name": "银华日利ETF", "amount_yi": 300.0},
+        {"code": "513310", "name": "中韩半导体ETF", "amount_yi": 200.0},
+        {"code": "510300", "name": "沪深300ETF华泰柏瑞", "amount_yi": 130.0},
+        {"code": "515880", "name": "通信ETF", "amount_yi": 15.0},
+        {"code": "159507", "name": "通信设备ETF", "amount_yi": 4.2},
+        {"code": "515050", "name": "5GETF", "amount_yi": 6.5},
+        {"code": "512480", "name": "半导体ETF", "amount_yi": 25.0},
+    ]
+    matched = match_sector_etfs(["通信", "通信设备"], ["光通信模块", "CPO概念"], etf_pool)
+    codes = [m[0]["code"] for m in matched]
+    assert "515880" in codes
+    assert "159507" in codes
+    assert "515050" in codes
+    assert "511880" not in codes
+    assert "513310" not in codes
+    assert "510300" not in codes
+    assert "512480" not in codes
+
+
+def test_api_substitutes_filters_st_illiquid_uncorrelated_and_runs_risk_engine(tmp_path: Path):
+    rng = np.random.default_rng(7)
+    r_target = rng.normal(0.001, 0.03, size=150)
+    # 1. Strong correlated lower-cost stock (corr60 & corr120 > 0.85, liquid 6亿)
+    r_good = r_target * 0.85 + rng.normal(0.0, 0.008, size=150)
+    # 2. Correlated sector ETF (corr60 & corr120 > 0.80, liquid 12亿, 1 lot = ~150元)
+    r_etf = r_target * 0.60 + rng.normal(0.0, 0.009, size=150)
+    # 3. Correlated ONLY on last 60d, uncorrelated on first 90d -> MUST fail corr120 >= 0.65!
+    r_half = np.concatenate([rng.normal(0.0, 0.03, size=90), r_target[90:] * 0.95])
+    # 4. Illiquid stock (0.3亿 < 1亿) -> MUST be rejected!
+    r_illiq = r_target * 0.95 + rng.normal(0.0, 0.003, size=150)
+
+    dfs = {
+        "300308": _make_series_df(r_target, start_price=500.0, avg_amt_yi=200.0),
+        "600487": _make_series_df(r_good, start_price=40.0, avg_amt_yi=6.0),
+        "515880": _make_series_df(r_etf, start_price=1.5, avg_amt_yi=12.0),
+        "002999": _make_series_df(r_half, start_price=25.0, avg_amt_yi=5.0),
+        "300999": _make_series_df(r_illiq, start_price=15.0, avg_amt_yi=0.3),
+    }
+
+    class _SubStubClient:
+        def resolve_ticker(self, user_input: str):
+            return "300308", "中际旭创"
+
+        def fetch_quote(self, code: str, as_of_date: str | None = None):
+            return QuoteSnapshot(code=code, name=code, price=500.0)
+
+        def fetch_market_breadth_snapshot(self):
+            return {"advancing": 2600, "declining": 2100, "flat": 100, "total_amount_yi": 12000.0, "index_amounts_yi": {}}
+
+        def fetch_daily_kline(self, code: str, as_of_date: str | None = None, years: int = 2, **kwargs):
+            if kwargs.get("is_index"):
+                return _make_series_df(np.full(150, 0.001), start_price=3800.0, avg_amt_yi=3000.0), False
+            return dfs[code].copy(), False
+
+        def fetch_stock_boards(self, code: str):
+            return (
+                [{"code": "BK1215", "name": "通信"}, {"code": "BK0448", "name": "通信设备"}],
+                [{"code": "BK1128", "name": "CPO概念"}],
+            )
+
+        def fetch_board_members_lite(self, board_code: str, limit: int = 100):
+            return [
+                {"code": "300308", "name": "中际旭创", "price": 500.0, "amount_yi": 200.0},
+                {"code": "600487", "name": "亨通光电", "price": 40.0, "amount_yi": 6.0},
+                {"code": "002999", "name": "半程相关股", "price": 25.0, "amount_yi": 5.0},
+                {"code": "300999", "name": "低流动性股", "price": 15.0, "amount_yi": 0.5},
+                {"code": "000888", "name": "*ST通信", "price": 8.0, "amount_yi": 3.0},
+            ]
+
+        def fetch_liquid_sector_etfs(self, max_pages: int = 3):
+            return [{"code": "515880", "name": "通信ETF", "price": 1.5, "amount_yi": 12.0}]
+
+    cfg = AppConfig(cache_db_path=tmp_path / "c.sqlite3", journal_db_path=tmp_path / "j.sqlite3")
+    app = create_app(config=cfg, data_client=_SubStubClient(), journal=PaperTradeJournal(cfg.journal_db_path))  # type: ignore[arg-type]
+    tc = TestClient(app)
+
+    r = tc.get("/api/substitutes?ticker=300308")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["code"] == "300308"
+    assert body["target_min_lot_shares"] == 100
+    assert body["target_lot_step_shares"] == 100
+
+    codes = [it["code"] for it in body["items"]]
+    assert "600487" in codes
+    assert "515880" in codes
+    assert "000888" not in codes  # ST excluded
+    assert "300999" not in codes  # <1亿 excluded
+    assert "002999" not in codes  # corr120 < 0.65 excluded
+
+    # Sorted by corr120 descending and every candidate has full risk-engine fields
+    corrs = [it["corr120"] for it in body["items"]]
+    assert corrs == sorted(corrs, reverse=True)
+    for it in body["items"]:
+        assert it["corr60"] >= 0.65 and it["corr120"] >= 0.65
+        assert it["stop_price"] is not None
+        assert it["max_position_pct"] is not None
+        assert len(it["sources"]) >= 1
+
+    # Strict no-recommendation and no-emoji invariants
+    raw_txt = r.text
+    assert "推荐" not in raw_txt
+    emoji_re = re.compile(r"[\U0001F000-\U0001FAFF\u2300-\u23FF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]")
+    assert not emoji_re.search(raw_txt)

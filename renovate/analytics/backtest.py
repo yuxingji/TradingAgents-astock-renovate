@@ -94,13 +94,27 @@ SignalFn = Callable[[pd.DataFrame, int, PatternParams], bool]
 # ---------------------------------------------------------------------------
 
 
-def board_limit_pct(code: str) -> float:
-    """Daily price-limit ratio by A-share board prefix."""
+_MAIN_BOARD_ST_10PCT_EFFECTIVE_DATE = "2026-07-06"
+
+
+def board_limit_pct(
+    code: str,
+    is_st: bool = False,
+    trade_date: str | None = None,
+) -> float:
+    """Daily price-limit ratio by A-share board prefix and point-in-time ST rule.
+
+    Per SSE/SZSE revised Trading Rules effective 2026-07-06, Main-Board ST / *ST
+    daily limits changed from ±5% to ±10%. Historical dates before 2026-07-06
+    keep ±5% for Main-Board ST; ChiNext/STAR stay ±20% and BSE stays ±30%.
+    """
     c = str(code).strip()
     if c.startswith(("688", "689", "300", "301")):
         return 0.20
-    if c.startswith(("8", "4", "92")):
+    if c.startswith(("92", "8", "4")):
         return 0.30
+    if is_st and trade_date is not None and str(trade_date)[:10] < _MAIN_BOARD_ST_10PCT_EFFECTIVE_DATE:
+        return 0.05
     return 0.10
 
 

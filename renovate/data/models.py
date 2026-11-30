@@ -199,6 +199,8 @@ class PositionSizingPlan(BaseModel):
     board_name: str
     board_group: Literal["10cm", "20cm", "30cm"]
     board_limit_pct: int
+    min_lot_shares: int = 100
+    lot_step_shares: int = 100
     empirical_p95_slippage_pct: float = 0.0
     empirical_avg_slippage_pct: float = 0.0
     empirical_worst_slippage_pct: float = 0.0
@@ -446,4 +448,61 @@ class SpeculativeRadarResponse(BaseModel):
     )
     lhb_latest_date: str | None = None
     items: list[SpeculativeStockItem] = Field(default_factory=list)
+    data_warnings: list[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Batch 5: Correlated Lower-Cost Substitutes (Industry + Concept + Sector ETF)
+# ---------------------------------------------------------------------------
+
+
+class SubstituteCandidate(BaseModel):
+    code: str
+    name: str
+    asset_type: Literal["stock", "etf"]
+    board_name: str
+    board_limit_pct: int
+    sources: list[str] = Field(default_factory=list)
+    price: float
+    change_pct: float
+    avg_amount_20d_yi: float
+    min_lot_shares: int
+    lot_step_shares: int
+    min_lot_cost_yuan: float
+    overlap_days: int
+    corr60: float
+    corr120: float
+    up_beta: float | None = None
+    down_beta: float | None = None
+    beta_flag: Literal["跌多涨少", "弹性均衡", "涨多跌少"] = "弹性均衡"
+    stop_price: float | None = None
+    target_1: float | None = None
+    upside_pct: float | None = None
+    downside_pct: float | None = None
+    risk_reward_ratio: float | None = None
+    max_position_pct: float | None = None
+    structure_verdict: str = ""
+    structure_label: str = ""
+    overall_light: Literal["red", "yellow", "green"] = "yellow"
+
+
+class SubstitutesResponse(BaseModel):
+    code: str
+    name: str
+    as_of_date: str
+    target_price: float
+    target_min_lot_shares: int
+    target_lot_step_shares: int
+    target_min_lot_cost_yuan: float
+    industry_boards: list[str] = Field(default_factory=list)
+    concept_boards: list[str] = Field(default_factory=list)
+    candidates_scanned: int = 0
+    candidates_passed: int = 0
+    min_corr_threshold: float = 0.65
+    min_avg_amount_20d_yi: float = 1.0
+    items: list[SubstituteCandidate] = Field(default_factory=list)
+    disclaimer: str = (
+        "仅基于近60日与120日后复权收益率相关系数(均≥0.65)及流动性(20日日均成交≥1亿)筛选同行业/概念/ETF标的；"
+        "历史走势相关不代表未来同步，跟风标的可能弱于龙头或正顶在阻力位下方，不构成投资建议。"
+    )
     data_warnings: list[str] = Field(default_factory=list)

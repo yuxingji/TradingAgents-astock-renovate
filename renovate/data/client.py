@@ -428,13 +428,15 @@ class AShareDataClient:
             "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
         )
 
-        # Tencent returns up to ~640 bars per request; chunk by 2-year windows to get full history
+        # Tencent returns up to ~640 bars per request; chunk by 2-year windows to get full history.
+        # Invariant: NEVER skip a failed chunk silently (a mid-history gap corrupts ATR, CYQ & patterns).
         all_rows: list[dict[str, Any]] = []
         cursor = start_d
         while cursor < end_d:
             chunk_end = min(end_d, cursor + timedelta(days=730))
             param_val = f"{sym},day,{cursor.strftime('%Y-%m-%d')},{chunk_end.strftime('%Y-%m-%d')},640,{adjust}"
             payload = None
+            used_ep = ""
             last_err: Exception | None = None
             for ep in endpoints:
                 try:
@@ -443,24 +445,30 @@ class AShareDataClient:
                     parsed = resp.json()
                     if isinstance(parsed, dict) and parsed.get("data"):
                         payload = parsed
+                        used_ep = ep
                         break
                 except Exception as exc:
                     last_err = exc
                     continue
             if payload is None:
-                if last_err is not None and not all_rows:
-                    raise last_err
-                cursor = chunk_end + timedelta(days=1)
-                continue
+                raise RuntimeError(
+                    f"Tencent kline chunk {cursor}..{chunk_end} failed across all hosts for {sym}: {last_err}"
+                ) from last_err
 
+            is_newfqkline = "newfqkline" in used_ep
             stock_node = (payload.get("data") or {}).get(sym) or {}
             bars = stock_node.get(day_field) or stock_node.get("day") or []
             for bar in bars:
                 if len(bar) < 6:
                     continue
-                # newfqkline layout: [date, open, close, high, low, vol_hands, {}, turnover_pct, amount_wan, ...]
-                turnover_val = self._safe_float(bar[7], default=0.0) if len(bar) > 7 and not isinstance(bar[7], dict) else 0.0
-                amount_wan = self._safe_float(bar[8], default=0.0) if len(bar) > 8 and not isinstance(bar[8], dict) else 0.0
+                # ONLY parse col 7 (turnover_pct) & col 8 (amount_wan) from newfqkline layout;
+                # legacy fqkline/get does NOT provide those columns at indices 7/8.
+                if is_newfqkline:
+                    turnover_val = self._safe_float(bar[7], default=0.0) if len(bar) > 7 and not isinstance(bar[7], dict) else 0.0
+                    amount_wan = self._safe_float(bar[8], default=0.0) if len(bar) > 8 and not isinstance(bar[8], dict) else 0.0
+                else:
+                    turnover_val = 0.0
+                    amount_wan = 0.0
                 all_rows.append(
                     {
                         "date": str(bar[0])[:10],
@@ -1259,6 +1267,169 @@ class AShareDataClient:
         except Exception as exc:
             logger.warning("High-turnover movers fetch failed: %s", exc)
             return []
+
+    # ------------------------------------------------------------------
+    # Batch 5: Industry / Concept Boards & Sector ETF Pool (Substitutes)
+    # ------------------------------------------------------------------
+
+    def fetch_stock_boards(self, code: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+        """Fetch Eastmoney F10 industry boards (rank 1..3) and precise concept boards (IS_PRECISE=='1').
+
+        Returns `(industry_boards, concept_boards)` where each item is `{"code": "BKxxxx", "name": "..."}`.
+        """
+        cache_key = f"stock_boards:{code}"
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return cached.get("industry", []), cached.get("concept", [])
+
+        industry: list[dict[str, str]] = []
+        concept: list[dict[str, str]] = []
+        try:
+            resp = self._em_get(
+                _EM_DATACENTER_URL,
+                params={
+                    "reportName": "RPT_F10_CORETHEME_BOARDTYPE",
+                    "columns": "BOARD_CODE,BOARD_NAME,IS_PRECISE,BOARD_RANK,NEW_BOARD_CODE",
+                    "filter": f'(SECURITY_CODE="{code}")',
+                    "pageSize": "60",
+                    "sortColumns": "BOARD_RANK",
+                    "sortTypes": "1",
+                    "source": "WEB",
+                    "client": "WEB",
+                },
+                timeout=12.0,
+            )
+            rows = (resp.json().get("result") or {}).get("data") or []
+            seen_ind: set[str] = set()
+            seen_con: set[str] = set()
+            for r in rows:
+                bk = str(r.get("NEW_BOARD_CODE") or "").strip()
+                name = str(r.get("BOARD_NAME") or "").strip()
+                rank = int(self._safe_float(r.get("BOARD_RANK"), default=999))
+                is_precise = str(r.get("IS_PRECISE") or "").strip()
+                if not bk or not name:
+                    continue
+                if rank <= 3 and bk not in seen_ind:
+                    seen_ind.add(bk)
+                    industry.append({"code": bk, "name": name})
+                elif is_precise == "1" and bk not in seen_con:
+                    seen_con.add(bk)
+                    concept.append({"code": bk, "name": name})
+            if industry or concept:
+                self.cache.set(cache_key, {"industry": industry, "concept": concept}, ttl_seconds=3600 * 24)
+        except Exception as exc:
+            logger.warning("F10 board membership fetch failed for %s: %s", code, exc)
+        return industry, concept
+
+    def fetch_board_members_lite(self, board_code: str, limit: int = 100) -> list[dict[str, Any]]:
+        """Fetch top liquid constituents of an Eastmoney board (`BKxxxx`) sorted by turnover."""
+        cache_key = f"board_members_lite:{board_code}:{limit}"
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        rows: list[dict[str, Any]] = []
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                if attempt > 0:
+                    time.sleep(0.5)
+                resp = self._em_get(
+                    "https://push2.eastmoney.com/api/qt/clist/get",
+                    params={
+                        "pn": "1",
+                        "pz": str(min(limit, 100)),
+                        "po": "1",
+                        "np": "1",
+                        "fltt": "2",
+                        "invt": "2",
+                        "fid": "f6",
+                        "fs": f"b:{board_code}",
+                        "fields": "f12,f14,f2,f3,f6,f8",
+                        "ut": _EM_UT,
+                    },
+                    timeout=12.0,
+                )
+                diff = (resp.json().get("data") or {}).get("diff") or []
+                for item in diff:
+                    c = str(item.get("f12") or "").strip()
+                    px = self._safe_float(item.get("f2"), default=0.0)
+                    if not (c.isdigit() and len(c) == 6) or px <= 0:
+                        continue
+                    rows.append(
+                        {
+                            "code": c,
+                            "name": str(item.get("f14") or c).strip(),
+                            "price": round(px, 2),
+                            "change_pct": round(self._safe_float(item.get("f3")), 2),
+                            "amount_yi": round(self._safe_float(item.get("f6")) / 1e8, 2),
+                            "turnover_pct": round(self._safe_float(item.get("f8")), 2),
+                        }
+                    )
+                if rows:
+                    self.cache.set(cache_key, rows, ttl_seconds=3600 * 6)
+                return rows
+            except Exception as exc:
+                last_exc = exc
+        logger.warning("Board members fetch failed for %s: %s", board_code, last_exc)
+        return rows
+
+    def fetch_liquid_sector_etfs(self, max_pages: int = 3) -> list[dict[str, Any]]:
+        """Fetch liquid A-share ETFs from Eastmoney push2 sorted by turnover (cached 6h)."""
+        cache_key = f"liquid_sector_etfs:{max_pages}"
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        rows: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for page in range(1, max_pages + 1):
+            try:
+                resp = self._em_get(
+                    "https://push2.eastmoney.com/api/qt/clist/get",
+                    params={
+                        "pn": str(page),
+                        "pz": "100",
+                        "po": "1",
+                        "np": "1",
+                        "fltt": "2",
+                        "invt": "2",
+                        "fid": "f6",
+                        "fs": "b:MK0021,b:MK0022,b:MK0023,b:MK0024",
+                        "fields": "f12,f14,f2,f3,f6,f8",
+                        "ut": _EM_UT,
+                    },
+                    timeout=12.0,
+                )
+                diff = (resp.json().get("data") or {}).get("diff") or []
+                if not diff:
+                    break
+                for item in diff:
+                    c = str(item.get("f12") or "").strip()
+                    px = self._safe_float(item.get("f2"), default=0.0)
+                    amt_yi = round(self._safe_float(item.get("f6")) / 1e8, 2)
+                    if not (c.isdigit() and len(c) == 6) or c in seen or px <= 0:
+                        continue
+                    seen.add(c)
+                    rows.append(
+                        {
+                            "code": c,
+                            "name": str(item.get("f14") or c).strip(),
+                            "price": round(px, 3),
+                            "change_pct": round(self._safe_float(item.get("f3")), 2),
+                            "amount_yi": amt_yi,
+                            "turnover_pct": round(self._safe_float(item.get("f8")), 2),
+                        }
+                    )
+                if len(diff) < 100 or (rows and rows[-1]["amount_yi"] < 0.3):
+                    break
+            except Exception as exc:
+                logger.warning("Liquid ETF list page %d failed: %s", page, exc)
+                break
+
+        if rows:
+            self.cache.set(cache_key, rows, ttl_seconds=3600 * 6)
+        return rows
 
     @staticmethod
     def _safe_float(val: Any, default: float = 0.0) -> float:

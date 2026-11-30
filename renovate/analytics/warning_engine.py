@@ -70,6 +70,21 @@ def _load_backtest_report(report_path: Path = DEFAULT_BACKTEST_REPORT_PATH) -> d
         return None
 
 
+def _lot_rules(code: str) -> tuple[int, int]:
+    """Return (min_lot_shares, lot_step_shares) by official A-share board rules.
+
+    - 科创板 (688/689): 200 shares minimum, increments by 1 share.
+    - 北交所 (920/83/87/88/43): 100 shares minimum, increments by 1 share.
+    - 主板 / 创业板 / ETF: 100 shares minimum, increments by 100 shares.
+    """
+    c = str(code or "").strip()
+    if c.startswith(("688", "689")):
+        return 200, 1
+    if c.startswith(("920", "83", "87", "88", "43", "8", "4")):
+        return 100, 1
+    return 100, 100
+
+
 def _board_meta(code: str) -> tuple[str, Literal["10cm", "20cm", "30cm"], int]:
     """Return (board_name, board_group, daily_limit_pct_int) for an A-share code."""
     c = str(code or "").strip()
@@ -941,6 +956,7 @@ def evaluate_risk_dashboard(
         else None
     )
 
+    min_lot_shares, lot_step_shares = _lot_rules(code)
     position_sizing = PositionSizingPlan(
         max_position_pct=max_position_pct,
         market_regime_cap_pct=market_regime_cap_pct,
@@ -950,6 +966,8 @@ def evaluate_risk_dashboard(
         board_name=b_name,
         board_group=b_group,
         board_limit_pct=b_limit,
+        min_lot_shares=min_lot_shares,
+        lot_step_shares=lot_step_shares,
         empirical_p95_slippage_pct=emp_p95_slip,
         empirical_avg_slippage_pct=emp_avg_slip,
         empirical_worst_slippage_pct=emp_worst_slip,

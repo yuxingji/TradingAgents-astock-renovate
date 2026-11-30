@@ -15,6 +15,7 @@ from renovate.ai.diagnosis import run_anti_sycophancy_diagnosis
 from renovate.analytics.cyq import compute_multi_timeframe_cyq
 from renovate.analytics.market_weather import build_market_weather
 from renovate.analytics.radar import build_fund_flow_radar, build_speculative_radar
+from renovate.analytics.substitutes import build_substitutes
 from renovate.analytics.warning_engine import evaluate_risk_dashboard
 from renovate.config import AppConfig
 from renovate.data.client import AShareDataClient, is_historical_date, parse_as_of_date
@@ -28,6 +29,7 @@ from renovate.data.models import (
     PaperTradeEntry,
     SearchResult,
     SpeculativeRadarResponse,
+    SubstitutesResponse,
 )
 from renovate.storage.journal import PaperTradeJournal
 
@@ -265,6 +267,29 @@ def create_app(
         except Exception as exc:
             logger.exception("Speculative radar failed")
             raise HTTPException(status_code=502, detail=f"活跃异动标的拉取失败：{exc}") from exc
+
+    @app.get("/api/substitutes", response_model=SubstitutesResponse)
+    def substitutes(
+        ticker: str = Query(..., min_length=1, max_length=32),
+        as_of_date: str | None = None,
+        limit: int = Query(default=12, ge=3, le=30),
+        sort_by: Literal["corr120", "min_lot_cost", "risk_reward"] = "corr120",
+        only_cheaper: bool = False,
+    ) -> SubstitutesResponse:
+        try:
+            return build_substitutes(
+                client=client,
+                ticker=ticker,
+                as_of_date=as_of_date,
+                limit=limit,
+                sort_by=sort_by,
+                only_cheaper=only_cheaper,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Substitutes search failed for %s", ticker)
+            raise HTTPException(status_code=502, detail=f"同板块平替检索失败：{exc}") from exc
 
     @app.get("/api/analyze", response_model=AnalysisResponse)
     def analyze(

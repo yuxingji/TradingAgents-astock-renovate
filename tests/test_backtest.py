@@ -593,3 +593,67 @@ def test_tencent_kline_multi_host_failover_and_native_turnover(tmp_path):
     assert len(df2) == 1
     assert any("proxy.finance.qq.com" in u for u in failover_urls)
     assert any("ifzq.gtimg.cn" in u for u in failover_urls)
+
+
+def test_tencent_kline_mid_chunk_failure_raises_and_legacy_fqkline_ignores_extra_cols(tmp_path):
+    """Review fix (b71d63d):
+    1. If chunk 1 succeeds and chunk 2 fails on all 3 hosts, MUST raise (no silent mid-history gap!).
+    2. Legacy `fqkline/get` MUST NOT misread bar[7]/bar[8] as turnover_pct/amount."""
+    from datetime import date
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import pytest
+
+    from renovate.config import AppConfig
+    from renovate.data.client import AShareDataClient
+
+    cfg = AppConfig(cache_db_path=tmp_path / "c2.sqlite3", journal_db_path=tmp_path / "j2.sqlite3")
+    client = AShareDataClient(cfg)
+
+    # 1. Chunk 1 succeeds, chunk 2 fails across all hosts -> MUST raise RuntimeError!
+    def fake_partial_fail(url, params=None, timeout=12.0, **kwargs):
+        p = (params or {}).get("param", "")
+        if "2022-" in p or "2023-" in p:
+            return SimpleNamespace(
+                raise_for_status=lambda: None,
+                json=lambda: {"code": 0, "data": {"sz002714": {"qfqday": [["2023-05-05", "40", "41", "42", "39", "10000"]]}}},
+            )
+        raise ConnectionError("all hosts dead on later chunk")
+
+    with patch.object(client._session, "get", side_effect=fake_partial_fail):
+        with pytest.raises(RuntimeError, match="failed across all hosts"):
+            client._fetch_tencent_kline("sz002714", years=4, end_date=date(2026, 11, 27), adjust="qfq")
+
+    # 2. Legacy fqkline (ifzq.gtimg.cn) with extra columns at index 7/8 MUST NOT parse them as turnover/amount
+    def fake_legacy_only(url, params=None, timeout=12.0, **kwargs):
+        if "newfqkline" in url:
+            raise ConnectionError("primary down")
+        return SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {
+                "code": 0,
+                "data": {
+                    "sz002714": {
+                        "qfqday": [["2026-11-27", "43.55", "42.95", "43.55", "42.12", "546049.00", {}, "99.99", "888888"]]
+                    }
+                },
+            },
+        )
+
+    with patch.object(client._session, "get", side_effect=fake_legacy_only):
+        df_leg = client._fetch_tencent_kline("sz002714", years=1, end_date=date(2026, 11, 27), adjust="qfq")
+    assert len(df_leg) == 1
+    assert df_leg.iloc[0]["turnover_pct"] == 0.0
+    assert df_leg.iloc[0]["amount"] == 0.0
+
+
+def test_board_limit_pct_historical_st_rule():
+    """Main-board ST stocks had ±5% before 2026-07-06 and ±10% on/after 2026-07-06."""
+    assert board_limit_pct("002667", is_st=True, trade_date="2026-07-05") == 0.05
+    assert board_limit_pct("600123", is_st=True, trade_date="2024-03-15") == 0.05
+    assert board_limit_pct("002667", is_st=True, trade_date="2026-07-06") == 0.10
+    assert board_limit_pct("002667", is_st=True, trade_date="2026-11-27") == 0.10
+    assert board_limit_pct("002667", is_st=False, trade_date="2024-03-15") == 0.10
+    assert board_limit_pct("300888", is_st=True, trade_date="2024-03-15") == 0.20
+    assert board_limit_pct("688123", is_st=True, trade_date="2024-03-15") == 0.20
+    assert board_limit_pct("920001", is_st=True, trade_date="2024-03-15") == 0.30
