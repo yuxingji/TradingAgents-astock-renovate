@@ -124,6 +124,7 @@ def _build_blind_payload(
             "is_cyclical_industry": valuation.is_cyclical_industry,
             "current_price": valuation.current_price,
             "total_market_cap_yi": valuation.total_market_cap_yi,
+            "float_market_cap_a_yi": valuation.float_market_cap_a_yi,
             "latest_report_name": valuation.latest_report_name,
             "latest_notice_date": valuation.latest_notice_date,
             "primary_anchor_metric": valuation.primary_anchor_metric,
@@ -141,10 +142,8 @@ def _build_blind_payload(
 
 
 # ---------------------------------------------------------------------------
-# Deterministic Backend Numeric Fact-Checker
+# Deterministic Backend Numeric Fact-Checker (Typed Buckets + Exact Rounding)
 # ---------------------------------------------------------------------------
-
-_NUM_EXTRACT_RE = re.compile(r"(?<![A-Za-z0-9_])([+-]?\d+(?:,\d{3})*(?:\.\d+)?)")
 
 # Patterns representing dates, technical indicator identifiers, structural windows, or list ordinals
 # that are NOT factual price/financial/statistical claims.
@@ -175,64 +174,160 @@ _CLAIM_NUM_RE = re.compile(
     r"(?<![A-Za-z0-9_])([+-]?\d+(?:,\d{3})*(?:\.\d+)?)(?:\s*(%|亿元|亿|万元|万|元|倍|x|X|pct|个百分点))?"
 )
 
+_PRICE_CONTEXT_RE = re.compile(r"(?:价|止损|阻力|支撑|目标|成本|收盘|均价|隐含|EPS|BPS)\s*[为是约达至到:：]?\s*$", re.IGNORECASE)
+_MULTIPLE_CONTEXT_RE = re.compile(r"(?:PE|PB|PS|PCF|盈亏比|市盈率|市净率|倍数)\s*(?:[-–]?(?:TTM|MRQ))?\s*[为是约达至到:：]?\s*$", re.IGNORECASE)
+_PCT_CONTEXT_RE = re.compile(r"(?:ROE|毛利率|净利率|负债率|同比|跌幅|涨幅|胜率|仓位|分位|获利盘|集中度|滑点)\s*[为是约达至到:：]?\s*$", re.IGNORECASE)
 
-def _collect_payload_numbers(obj: Any, out: set[float], codes: set[str]) -> None:
-    """Recursively collect every numeric value and stock code from the blind fact payload."""
+_PRICE_KEY_TOKENS: tuple[str, ...] = (
+    "close", "price", "stop_price", "target_1", "target_2", "support_1",
+    "invalidation_price", "avg_cost", "main_peak_price", "support_zone",
+    "resistance_zone", "implied_price", "user_cost", "eps", "bps",
+    "p5", "p15", "p50", "p85", "p95",
+)
+_MULTIPLE_KEY_TOKENS: tuple[str, ...] = (
+    "multiple", "implied_pe", "pe_ttm", "pb_mrq", "ps_ttm", "pcf_ocf_ttm",
+    "risk_reward_ratio", "ocf_to_net_profit", "current_ratio", "volume_ratio",
+    "up_beta", "down_beta", "stop_in_atr_multiple",
+)
+_AMOUNT_YI_KEY_TOKENS: tuple[str, ...] = (
+    "_yi", "revenue_yi", "net_profit_yi", "deduct_profit_yi", "ocf_yi",
+    "market_cap_yi", "mcap_yi",
+)
+_AMOUNT_WAN_KEY_TOKENS: tuple[str, ...] = ("_wan",)
+_PCT_KEY_TOKENS: tuple[str, ...] = (
+    "pct", "profit_ratio", "concentration", "trap_ratio", "support_ratio",
+    "margin", "roe", "yoy", "win_rate", "diff_pp", "share", "slippage",
+    "cap", "percentile", "advance_ratio", "turnover", "change", "upside",
+    "downside", "pnl", "recovery", "distance", "delta", "debt_ratio",
+    "ci95_range",
+)
+
+
+def _classify_key(key: str) -> str:
+    k = key.lower()
+    if any(tok in k for tok in _AMOUNT_YI_KEY_TOKENS):
+        return "amount_yi"
+    if any(tok in k for tok in _AMOUNT_WAN_KEY_TOKENS):
+        return "amount_wan"
+    if any(tok in k for tok in _MULTIPLE_KEY_TOKENS):
+        return "multiple"
+    if any(tok in k for tok in _PRICE_KEY_TOKENS):
+        return "price"
+    if any(tok in k for tok in _PCT_KEY_TOKENS):
+        return "pct"
+    return "other"
+
+
+def _collect_typed_payload_numbers(
+    obj: Any,
+    buckets: dict[str, set[float]],
+    codes: set[str],
+    key: str = "",
+) -> None:
+    """Recursively collect structured numeric leaves into semantic unit buckets.
+
+    Intentionally ignores prose strings (`summary`, `detail`, `note`, `disclaimer`, `signals`)
+    so verbose commentary never pollutes numeric verification buckets. Only `metric` /
+    `metric_value` strings with explicit units are parsed into their matching unit bucket.
+    """
     if obj is None or isinstance(obj, bool):
         return
     if isinstance(obj, (int, float)):
         val = float(obj)
-        out.add(val)
-        out.add(abs(val))
+        b = _classify_key(key)
+        buckets[b].add(val)
+        if b == "amount_yi":
+            buckets["amount_wan"].add(val * 10000.0)
+        elif b == "amount_wan":
+            buckets["amount_yi"].add(val / 10000.0)
         return
     if isinstance(obj, str):
-        for m in re.finditer(r"\b\d{6}\b", obj):
-            codes.add(m.group(0))
-        for m in _NUM_EXTRACT_RE.finditer(obj):
-            raw = m.group(1).replace(",", "")
-            try:
-                val = float(raw)
-                out.add(val)
-                out.add(abs(val))
-            except ValueError:
-                continue
+        if key.lower() in ("code", "ticker"):
+            for m in re.finditer(r"\b\d{6}\b", obj):
+                codes.add(m.group(0))
+        elif key.lower() in ("metric", "metric_value"):
+            for m in _CLAIM_NUM_RE.finditer(obj):
+                raw_n = m.group(1).replace(",", "")
+                unit = (m.group(2) or "").strip()
+                try:
+                    val = float(raw_n)
+                except ValueError:
+                    continue
+                if unit in ("%", "pct", "个百分点"):
+                    buckets["pct"].add(val)
+                elif unit in ("倍", "x", "X"):
+                    buckets["multiple"].add(val)
+                elif unit in ("亿", "亿元"):
+                    buckets["amount_yi"].add(val)
+                    buckets["amount_wan"].add(val * 10000.0)
+                elif unit in ("万", "万元"):
+                    buckets["amount_wan"].add(val)
+                    buckets["amount_yi"].add(val / 10000.0)
+                elif unit == "元":
+                    buckets["price"].add(val)
         return
     if isinstance(obj, dict):
-        for v in obj.values():
-            _collect_payload_numbers(v, out, codes)
+        for k, v in obj.items():
+            _collect_typed_payload_numbers(v, buckets, codes, key=str(k))
         return
     if isinstance(obj, (list, tuple)):
         for item in obj:
-            _collect_payload_numbers(item, out, codes)
+            _collect_typed_payload_numbers(item, buckets, codes, key=key)
 
 
-def _is_number_grounded(val: float, allowed: set[float]) -> bool:
-    """Check whether `val` matches any payload number within tight rounding tolerance."""
-    if not allowed:
+def _matches_exact_rounded(val: float, decimals: int, refs: set[float]) -> bool:
+    """Exact rounded equality against `refs` at the emitted token's precision.
+
+    - When LLM writes decimals (`d >= 1`, e.g. `24.2`, `532.19`): `round(ref, d) == val`
+      (or magnitude match for signed changes like `-163.05%` cited as `下跌 163.05%`).
+    - When LLM writes an integer (`d == 0`, e.g. `52%`, `532元`): matches if `round(ref, 1) == val`
+      (i.e. within ±0.05 of the exact integer, such as `7.0` -> `7%`), OR for large numbers
+      (`abs(ref) >= 100`) if `round(ref, 0) == val` (e.g. `532.19` -> `532元`, `6268.72` -> `6269亿`).
+    """
+    if not refs:
         return False
     av = abs(val)
-    for ref in allowed:
-        # Tight tolerance: covers 1-decimal or 2-decimal rounding (e.g. 24.2005 -> 24.2, 532.19 -> 532.2)
-        tol = max(0.06, abs(ref) * 0.006)
-        if abs(val - ref) <= tol or abs(av - abs(ref)) <= tol:
-            return True
+    for ref in refs:
+        ar = abs(ref)
+        if decimals >= 1:
+            if abs(round(ref, decimals) - val) < 1e-9 or abs(round(ar, decimals) - av) < 1e-9:
+                return True
+        else:
+            if abs(round(ref, 1) - val) < 1e-9 or abs(round(ar, 1) - av) < 1e-9:
+                return True
+            if ar >= 100.0 and (abs(round(ref, 0) - val) < 1e-9 or abs(round(ar, 0) - av) < 1e-9):
+                return True
     return False
 
 
 def verify_llm_numbers_against_payload(text: str, payload: dict[str, Any]) -> tuple[str, list[str]]:
-    """Verify every factual numeric claim in `text` against `payload`.
+    """Verify every factual numeric claim in `text` against typed buckets of `payload`.
 
-    Returns `(annotated_text, unverified_tokens)` where any numeric token not grounded in
-    the blind fact payload is suffixed with `[未核验]` and recorded in `unverified_tokens`.
+    Matching rules by unit/context:
+    - `元` or price context -> `price` bucket ONLY (prices, stops, targets, implied prices, EPS/BPS).
+    - `%` / `pct` / `个百分点` or pct context -> `pct` bucket ONLY.
+    - `倍` / `x` / `X` or multiple context -> `multiple` bucket ONLY.
+    - `亿` / `亿元` -> `amount_yi` bucket ONLY; `万` / `万元` -> `amount_wan` bucket ONLY.
+    - Untyped numbers: integers `< 10` and years (`1990..2035`) pass; remainder must match
+      the union of structured buckets by exact rounded equality.
+
+    Returns `(annotated_text, unverified_tokens)` with ungrounded numbers suffixed `[未核验]`.
     """
     if not text or not text.strip():
         return text, []
 
-    allowed_nums: set[float] = set()
+    buckets: dict[str, set[float]] = {
+        "price": set(),
+        "pct": set(),
+        "multiple": set(),
+        "amount_yi": set(),
+        "amount_wan": set(),
+        "other": set(),
+    }
     allowed_codes: set[str] = set()
-    _collect_payload_numbers(payload, allowed_nums, allowed_codes)
+    _collect_typed_payload_numbers(payload, buckets, allowed_codes)
+    all_structured: set[float] = set().union(*buckets.values())
 
-    # Identify character spans that belong to dates, indicator labels, timeframes, or list ordinals
     ignored_spans: list[tuple[int, int]] = [
         (m.start(), m.end()) for m in _IGNORABLE_CONTEXT_SPAN_RE.finditer(text)
     ]
@@ -246,7 +341,7 @@ def verify_llm_numbers_against_payload(text: str, payload: dict[str, Any]) -> tu
 
     for m in _CLAIM_NUM_RE.finditer(text):
         num_str = m.group(1)
-        unit_str = m.group(2) or ""
+        unit_str = (m.group(2) or "").strip()
         full_tok = m.group(0)
         start, end = m.start(), m.end()
 
@@ -254,7 +349,6 @@ def verify_llm_numbers_against_payload(text: str, payload: dict[str, Any]) -> tu
             continue
 
         clean_num = num_str.replace(",", "")
-        # Stock code match (6-digit code present in payload)
         if clean_num.isdigit() and len(clean_num) == 6 and clean_num in allowed_codes:
             continue
 
@@ -263,20 +357,34 @@ def verify_llm_numbers_against_payload(text: str, payload: dict[str, Any]) -> tu
         except ValueError:
             continue
 
-        # Standard risk budget constant 0 / 1% / 10% (only when explicitly matching system cap rules)
-        grounded = _is_number_grounded(val, allowed_nums)
-        # Also allow ratio <-> percentage conversion (e.g. payload 0.01 <-> text 1%, payload 0.65 <-> text 65%)
-        if not grounded and unit_str == "%":
-            grounded = _is_number_grounded(val / 100.0, allowed_nums)
-        # Also allow 亿元 <-> 万元 conversion if payload stored 万元 (e.g. fund_flow_5d_net_wan)
-        if not grounded and unit_str in ("亿", "亿元"):
-            grounded = _is_number_grounded(val * 10000.0, allowed_nums)
-        elif not grounded and unit_str in ("万", "万元"):
-            grounded = _is_number_grounded(val / 10000.0, allowed_nums)
+        decimals = len(clean_num.split(".")[1]) if "." in clean_num else 0
+        prefix = text[max(0, start - 16) : start]
+
+        if unit_str in ("%", "pct", "个百分点"):
+            grounded = _matches_exact_rounded(val, decimals, buckets["pct"])
+        elif unit_str in ("倍", "x", "X"):
+            grounded = _matches_exact_rounded(val, decimals, buckets["multiple"])
+        elif unit_str in ("亿", "亿元"):
+            grounded = _matches_exact_rounded(val, decimals, buckets["amount_yi"])
+        elif unit_str in ("万", "万元"):
+            grounded = _matches_exact_rounded(val, decimals, buckets["amount_wan"])
+        elif unit_str == "元":
+            grounded = _matches_exact_rounded(val, decimals, buckets["price"])
+        else:
+            # Untyped number: check immediate semantic context first
+            if _PRICE_CONTEXT_RE.search(prefix):
+                grounded = _matches_exact_rounded(val, decimals, buckets["price"])
+            elif _MULTIPLE_CONTEXT_RE.search(prefix):
+                grounded = _matches_exact_rounded(val, decimals, buckets["multiple"])
+            elif _PCT_CONTEXT_RE.search(prefix):
+                grounded = _matches_exact_rounded(val, decimals, buckets["pct"])
+            elif decimals == 0 and (0 <= val < 10 or 1990 <= val <= 2035):
+                grounded = True
+            else:
+                grounded = _matches_exact_rounded(val, decimals, all_structured)
 
         if not grounded:
             pieces.append(text[last_idx:end])
-            # Avoid double-tagging if model/retry already had [未核验]
             if not text[end : end + 5].startswith("[未核验]"):
                 pieces.append("[未核验]")
             last_idx = end

@@ -508,10 +508,31 @@ def build_fund_flow_radar(
 
     csi300_rows = client.fetch_board_fund_flows(_BOARD_CSI300, max_pages=4)
     sse50_rows = client.fetch_board_fund_flows(_BOARD_SSE50, max_pages=1)
-    if not csi300_rows and universe in ("csi300", "all"):
-        warnings.append("沪深300成分股资金流排行暂时不可用")
-    if not sse50_rows and universe in ("sse50", "all"):
-        warnings.append("上证50成分股资金流排行暂时不可用")
+    push2_err = getattr(client, "last_push2_clist_error", None)
+    used_sina_fallback = any(
+        r.get("source") == "sina_fallback" for r in (csi300_rows[:1] + sse50_rows[:1])
+    )
+    upstream_failed = False
+    upstream_error: str | None = None
+    if used_sina_fallback:
+        upstream_failed = True
+        upstream_error = str(push2_err or "push2 clist 暂不可用")
+        warnings.append("行情源 push2 暂不可用（502），权重股列表已降级至新浪行情（主力净流入字段暂缺）")
+    else:
+        if not csi300_rows and universe in ("csi300", "all"):
+            if push2_err:
+                upstream_failed = True
+                upstream_error = str(push2_err)
+                warnings.append("行情源 push2 暂不可用（502），沪深300成分股列表无法拉取")
+            else:
+                warnings.append("沪深300成分股资金流排行暂时不可用")
+        if not sse50_rows and universe in ("sse50", "all"):
+            if push2_err:
+                upstream_failed = True
+                upstream_error = str(push2_err)
+                warnings.append("行情源 push2 暂不可用（502），上证50成分股列表无法拉取")
+            else:
+                warnings.append("上证50成分股资金流排行暂时不可用")
 
     total_scanned, ranked = rank_heavyweight_flows(
         csi300_rows=csi300_rows,
@@ -537,6 +558,8 @@ def build_fund_flow_radar(
         heavyweight_total_scanned=total_scanned,
         heavyweight_flows=ranked,
         late_volume_validated=False,
+        upstream_failed=upstream_failed,
+        upstream_error=upstream_error,
         data_warnings=warnings,
     )
 
@@ -557,10 +580,20 @@ def build_speculative_radar(
 
     lhb_date, lhb_rows = client.fetch_latest_dragon_tiger(limit=80)
     movers = client.fetch_high_turnover_movers(limit=60)
+    push2_err = getattr(client, "last_push2_clist_error", None)
+    spec_upstream_failed = False
+    spec_upstream_error: str | None = None
     if not lhb_rows:
         warnings.append("最新龙虎榜数据暂时不可用")
     if not movers:
-        warnings.append("高换手异动列表暂时不可用")
+        if push2_err:
+            spec_upstream_failed = True
+            spec_upstream_error = str(push2_err)
+            warnings.append("行情源 push2 暂不可用（502），高换手异动列表无法拉取")
+        else:
+            warnings.append("高换手异动列表暂时不可用")
+    elif movers[0].get("source") == "sina_fallback":
+        warnings.append("行情源 push2 暂不可用（502），高换手异动列表已自动切换至新浪行情（主力净流入字段暂缺）")
 
     mover_by_code = {r["code"]: r for r in movers if is_a_share_stock_code(r.get("code", ""))}
     lhb_by_code = {r["code"]: r for r in lhb_rows if is_a_share_stock_code(r.get("code", ""))}
@@ -654,5 +687,7 @@ def build_speculative_radar(
         generated_at=datetime.now(MARKET_TZ).strftime("%Y-%m-%d %H:%M:%S %z"),
         lhb_latest_date=lhb_date,
         items=final_items,
+        upstream_failed=spec_upstream_failed,
+        upstream_error=spec_upstream_error,
         data_warnings=warnings,
     )

@@ -550,3 +550,223 @@ def test_run_anti_sycophancy_diagnosis_flags_unverified_numbers_end_to_end():
     assert "77.7%[未核验]" in res.red_team_risks[1]
     assert "999 元[未核验]" in res.action_plan
     assert "【数字核验提示】" in res.action_plan
+
+
+def test_fact_checker_typed_buckets_block_cross_unit_and_random_1000_false_pass_under_5pct():
+    # Realistic full blind payload with ~120+ values across all categories + verbose prose strings
+    full_payload = {
+        "stock": {"code": "300308", "name": "中际旭创", "as_of_date": "2026-11-30"},
+        "market_weather": {
+            "regime": "caution",
+            "regime_position_cap_pct": 10.0,
+            "advance_ratio_pct": 48.3,
+            "signals": ["沪深300跌破20日均线，上方15%阻力明显，过去5年胜率仅42%"],
+        },
+        "cyq_summary": {
+            "mid": {
+                "close": 532.19,
+                "profit_ratio_pct": 62.5,
+                "avg_cost": 495.40,
+                "main_peak_price": 500.20,
+                "concentration_90_pct": 18.2,
+                "upper_trap_15pct_ratio": 12.4,
+                "lower_support_15pct_ratio": 45.1,
+                "migration_summary": "近20日低位筹码变动+3.7%，高位筹码增加+8.9%",
+            }
+        },
+        "risk_dashboard": {
+            "invalidation_price": 461.66,
+            "support_zone": [455.0, 470.0],
+            "resistance_zone": [608.76, 645.20],
+            "risk_reward": {
+                "current_price": 532.19,
+                "stop_price": 461.66,
+                "target_1": 608.76,
+                "upside_pct": 14.39,
+                "downside_pct": 13.25,
+                "risk_reward_ratio": 1.09,
+                "atr14_pct": 6.42,
+            },
+            "position_sizing": {
+                "max_position_pct": 7.0,
+                "market_regime_cap_pct": 10.0,
+                "risk_budget_cap_pct": 7.0,
+                "effective_risk_dist_pct": 14.29,
+                "empirical_p95_slippage_pct": 1.04,
+            },
+            "hard_warnings": [
+                {"severity": "yellow", "title": "现金流偏弱", "metric": "现金流/净利 0.36x", "detail": "低于 0.50 倍"}
+            ],
+        },
+        "fundamentals_and_valuation": {
+            "current_price": 532.19,
+            "total_market_cap_yi": 6268.72,
+            "float_market_cap_a_yi": 5906.97,
+            "pe_anchor": {
+                "current_multiple": 24.20,
+                "current_percentile_pct": 18.9,
+                "p25_multiple": 26.95,
+                "p50_multiple": 43.61,
+                "p75_multiple": 62.08,
+                "implied_price_p25": 592.67,
+                "implied_price_p50": 959.04,
+                "implied_price_p75": 1365.22,
+            },
+            "pb_anchor": {
+                "current_multiple": 6.64,
+                "current_percentile_pct": 45.6,
+                "p25_multiple": 3.61,
+                "p50_multiple": 7.01,
+                "p75_multiple": 10.19,
+                "implied_price_p25": 289.34,
+                "implied_price_p50": 561.85,
+                "implied_price_p75": 816.72,
+            },
+            "ps_ttm": 7.57,
+            "pcf_ocf_ttm": 46.61,
+            "financial_periods_recent": [
+                {
+                    "revenue_yi": 412.50,
+                    "revenue_yoy_pct": 115.20,
+                    "net_profit_yi": 222.38,
+                    "net_profit_yoy_pct": 211.81,
+                    "gross_margin_pct": 38.45,
+                    "net_margin_pct": 53.91,
+                    "roe_pct": 44.26,
+                    "roe_ttm_pct": 37.85,
+                    "roe_single_q_pct": 11.98,
+                    "debt_ratio_pct": 23.46,
+                    "eps": 19.12,
+                    "bps": 80.11,
+                }
+            ],
+            "consensus_separate": {
+                "org_count": 26,
+                "items": [{"year": 2026, "eps": 29.152, "implied_pe": 18.26}],
+            },
+        },
+    }
+
+    # 1. Specific regression checks from Claude review:
+    # - Fabricated "ROE 52%", "1200 元", "35 倍", "999 亿" MUST all be caught!
+    # - Cross-unit leak: PE=24.20 is in `multiple`, so "ROE 24.2%" and "24.2 元" MUST be caught!
+    # - Prose number "42%" inside `signals` MUST NOT pollute `pct` bucket!
+    for bad_phrase in ("ROE 52%", "目标价 1200 元", "估值 35 倍", "营收 999 亿", "ROE 24.2%", "支撑价 24.2 元", "胜率 42%"):
+        _, bad = verify_llm_numbers_against_payload(bad_phrase, full_payload)
+        assert len(bad) == 1, f"Expected fabricated phrase `{bad_phrase}` to be flagged, got {bad}"
+
+    # 2. Untyped small integer < 10 and year pass cleanly; grounded typed numbers pass cleanly
+    _, ok_bad = verify_llm_numbers_against_payload(
+        "共 3 项风险，2026 年一致预期 EPS 29.15 元（对应 PE 18.26 倍），A股流通市值 5907 亿，ROE 44.26%，止损 461.66 元。",
+        full_payload,
+    )
+    assert ok_bad == []
+
+    # 3. Monte Carlo test: 1,000 random numbers across %, 元, 倍, 亿, and untyped (>= 10) -> false pass rate MUST be < 5%!
+    rng = np.random.default_rng(20261201)
+    false_passes = 0
+    total = 1000
+    for i in range(total):
+        bucket = i % 5
+        if bucket == 0:  # % (mix of integers & 1-decimal)
+            v = int(rng.integers(1, 150)) if (i % 2 == 0) else round(float(rng.uniform(0.5, 150.0)), 1)
+            phrase = f"指标变化 {v}%"
+        elif bucket == 1:  # 元 price
+            v = round(float(rng.uniform(10.0, 1500.0)), 2)
+            phrase = f"参考价 {v} 元"
+        elif bucket == 2:  # 倍 multiple
+            v = round(float(rng.uniform(1.5, 100.0)), 1)
+            phrase = f"估值倍数 {v} 倍"
+        elif bucket == 3:  # 亿 amount
+            v = round(float(rng.uniform(5.0, 8000.0)), 1)
+            phrase = f"资金规模 {v} 亿"
+        else:  # untyped >= 10
+            v = round(float(rng.uniform(10.5, 999.9)), 1)
+            phrase = f"测算值 {v}"
+        _, bad = verify_llm_numbers_against_payload(phrase, full_payload)
+        if not bad:
+            false_passes += 1
+
+    false_pass_rate = false_passes / total
+    assert false_pass_rate < 0.05, f"False pass rate {false_pass_rate:.2%} ({false_passes}/{total}) exceeded 5%!"
+
+
+def test_bps_jump_note_cyclical_keywords_market_cap_scope_and_roe_ttm(tmp_path: Path):
+    from renovate.analytics.valuation import is_cyclical_industry
+    from renovate.data.client import AShareDataClient
+
+    # 1. Expanded cyclical keywords (without needing a loss-making period!)
+    for ind in ("养殖业", "生猪养殖", "基础化工", "铜", "锂", "稀土", "小金属", "能源金属"):
+        assert is_cyclical_industry(ind), f"{ind} should be classified as cyclical"
+
+    # 2. BPS jump (35.74 -> 80.11, +124.1%) emits explicit warning in pb_anchor.applicability_note & float_market_cap_a_yi
+    fin_jump = [
+        {
+            "report_date": "2026-09-30",
+            "notice_date": "2026-10-30",
+            "report_name": "2026三季报",
+            "revenue_yi": 412.5,
+            "revenue_yoy_pct": 115.0,
+            "net_profit_yi": 222.38,
+            "net_profit_yoy_pct": 211.8,
+            "deduct_profit_yi": 220.0,
+            "bps": 80.11,
+            "roe_pct": 44.26,
+            "roe_ttm_pct": 37.85,
+            "roe_single_q_pct": 11.98,
+        },
+        {
+            "report_date": "2026-06-30",
+            "notice_date": "2026-08-22",
+            "report_name": "2026中报",
+            "revenue_yi": 250.0,
+            "net_profit_yi": 136.51,
+            "bps": 35.74,
+            "roe_pct": 37.62,
+        },
+    ]
+    val_rows = _make_val_history(200, pe_base=30.0, pb_base=6.0, close_end=532.19, board_name="通信设备", latest_pe=24.20, latest_pb=6.64)
+    val_rows[-1]["total_mcap_yi"] = 6268.72
+    val_rows[-1]["float_mcap_a_yi"] = 5906.97
+    res = build_valuation_analysis(_ValStubClient("300308", "中际旭创", fin_jump, val_rows, None, 532.19), "300308")  # type: ignore[arg-type]
+    assert "BPS" in res.pb_anchor.applicability_note and "80.11" in res.pb_anchor.applicability_note
+    assert "35.74" in res.pb_anchor.applicability_note
+    assert res.total_market_cap_yi == 6268.72
+    assert res.float_market_cap_a_yi == 5906.97
+    assert "A 股流通市值" in res.market_cap_scope
+
+    # 3. PIT-safe ROE_TTM & single-quarter ROE math in AShareDataClient.fetch_financial_statements
+    client = AShareDataClient(AppConfig(cache_db_path=tmp_path / "roe_cache.sqlite3"))
+    fake_main = [
+        {"REPORT_DATE": "2026-09-30", "NOTICE_DATE": "2026-10-30", "REPORT_DATE_NAME": "2026三季报", "PARENTNETPROFIT": 90e8, "ROEJQ": 22.0},
+        {"REPORT_DATE": "2026-06-30", "NOTICE_DATE": "2026-08-25", "REPORT_DATE_NAME": "2026中报", "PARENTNETPROFIT": 50e8, "ROEJQ": 13.0},
+        {"REPORT_DATE": "2026-03-31", "NOTICE_DATE": "2026-04-20", "REPORT_DATE_NAME": "2026一季报", "PARENTNETPROFIT": 20e8, "ROEJQ": 5.5},
+        {"REPORT_DATE": "2025-12-31", "NOTICE_DATE": "2026-03-25", "REPORT_DATE_NAME": "2025年报", "PARENTNETPROFIT": 80e8, "ROEJQ": 21.5},
+        {"REPORT_DATE": "2025-09-30", "NOTICE_DATE": "2025-10-28", "REPORT_DATE_NAME": "2025三季报", "PARENTNETPROFIT": 60e8, "ROEJQ": 16.0},
+    ]
+    fake_bal = [
+        {"REPORT_DATE": "2026-09-30", "NOTICE_DATE": "2026-10-30", "TOTAL_EQUITY": 440e8},
+        {"REPORT_DATE": "2026-06-30", "NOTICE_DATE": "2026-08-25", "TOTAL_EQUITY": 360e8},
+        {"REPORT_DATE": "2026-03-31", "NOTICE_DATE": "2026-04-20", "TOTAL_EQUITY": 340e8},
+        {"REPORT_DATE": "2025-12-31", "NOTICE_DATE": "2026-03-25", "TOTAL_EQUITY": 320e8},
+        {"REPORT_DATE": "2025-09-30", "NOTICE_DATE": "2025-10-28", "TOTAL_EQUITY": 360e8},
+    ]
+
+    def _fake_dc(report_name, code, **kwargs):
+        if report_name == "RPT_F10_FINANCE_MAINFINADATA":
+            return {"result": {"data": fake_main}}
+        if report_name == "RPT_DMSK_FN_BALANCE":
+            return {"result": {"data": fake_bal}}
+        return {"result": {"data": []}}
+
+    with patch.object(client, "_query_datacenter", side_effect=_fake_dc):
+        periods = client.fetch_financial_statements("300308", as_of_date="2026-11-30", max_periods=8)
+
+    q3 = periods[0]
+    # NP_TTM = 90 + 80 - 60 = 110; avg_eq(2026Q3=440, 2025Q3=360) = 400 -> ROE_TTM = 110 / 400 = 27.50%
+    assert q3["roe_ttm_pct"] == 27.5
+    # Single-quarter Q3: NP_Q3 = 90 - 50 = 40; avg_eq(440, 360) = 400 -> ROE_Q3 = 40 / 400 = 10.00%
+    assert q3["roe_single_q_pct"] == 10.0
+    # Annual 2025 uses ROEJQ directly (21.5%)
+    ann25 = next(p for p in periods if p["report_date"] == "2025-12-31")
+    assert ann25["roe_ttm_pct"] == 21.5

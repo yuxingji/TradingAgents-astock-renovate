@@ -40,18 +40,37 @@ _CYCLICAL_INDUSTRY_KEYWORDS: tuple[str, ...] = (
     "有色",
     "稀土",
     "黄金",
-    "小金属",
+    "白银",
+    "贵金属",
     "工业金属",
     "能源金属",
-    "贵金属",
+    "小金属",
+    "铜",
+    "铝",
+    "锂",
+    "钴",
+    "镍",
+    "锌",
+    "铅",
+    "锡",
+    "钨",
+    "钼",
     "养殖",
+    "猪",
+    "生猪",
     "农林牧渔",
     "畜牧",
     "饲料",
     "航运",
     "港口",
     "化工",
+    "基础化工",
     "化学",
+    "农化",
+    "氯碱",
+    "纯碱",
+    "塑料",
+    "橡胶",
     "石油",
     "石化",
     "油服",
@@ -239,6 +258,24 @@ def evaluate_financial_red_flags(
     return flags
 
 
+def _detect_bps_jump_note(periods: list[FinancialPeriodItem]) -> str | None:
+    """Detect sudden >= +40% or <= -30% quarter-over-quarter BPS jumps (equity raise / placement / capital event)."""
+    recent = periods[:4]
+    for i in range(len(recent) - 1):
+        curr = recent[i]
+        prev = recent[i + 1]
+        if curr.bps is None or prev.bps is None or curr.bps <= 0 or prev.bps <= 0:
+            continue
+        chg = (curr.bps / prev.bps - 1.0) * 100.0
+        if chg >= 40.0 or chg <= -30.0:
+            return (
+                f"注意：每股净资产(BPS)由 {prev.report_name} 的 {prev.bps:.2f} 元突变至 "
+                f"{curr.report_name} 的 {curr.bps:.2f} 元（{chg:+.1f}%），疑似增发/股权融资或资本公积大幅变动，"
+                "历史 PB 分位中枢存在结构性失真，勿机械套用历史 PB 区间。"
+            )
+    return None
+
+
 def _compute_anchor_band(
     metric: Literal["PE_TTM", "PB_MRQ"],
     history_rows: list[dict[str, Any]],
@@ -247,6 +284,7 @@ def _compute_anchor_band(
     cyclical: bool,
     high_growth: bool,
     high_growth_reason: str,
+    bps_jump_note: str | None = None,
 ) -> ValuationAnchorBand:
     col = "pe_ttm" if metric == "PE_TTM" else "pb_mrq"
     vals_all = [r[col] for r in history_rows if r.get(col) is not None]
@@ -415,6 +453,8 @@ def _compute_anchor_band(
         if cyclical
         else "PB-MRQ 可作辅助估值水位参考；轻资产或 ROE 剧烈变化的高成长股 PB 中枢可能随盈利能力抬升/回落而漂移。"
     )
+    if bps_jump_note:
+        pb_note = f"{bps_jump_note} {pb_note}"
     return ValuationAnchorBand(
         metric="PB_MRQ",
         current_multiple=round(current_multiple, 2),
@@ -515,14 +555,16 @@ def build_valuation_analysis(
     cur_ps = _scaled(latest_val.get("ps_ttm")) if latest_val else None
     cur_pcf = _scaled(latest_val.get("pcf_ocf_ttm")) if latest_val else None
     total_mcap_yi = _scaled(latest_val.get("total_mcap_yi")) if latest_val else None
+    float_mcap_a_yi = _scaled(latest_val.get("float_mcap_a_yi")) if latest_val else None
 
     if not val_rows:
         warnings.append("未能拉取到历史日度估值序列(RPT_VALUEANALYSIS_DET)，历史分位区间不可用")
     if not periods:
         warnings.append(f"截至 {cutoff}（按公告披露日过滤）未拉取到已披露财报记录")
 
-    # 2. High-growth & cyclical classification
+    # 2. High-growth, cyclical & BPS-jump classification
     cyclical = is_cyclical_industry(industry_name)
+    bps_jump_note = _detect_bps_jump_note(periods)
     high_growth = False
     high_growth_reason = ""
     if periods:
@@ -551,6 +593,7 @@ def build_valuation_analysis(
         cyclical=cyclical,
         high_growth=high_growth,
         high_growth_reason=high_growth_reason,
+        bps_jump_note=bps_jump_note,
     )
 
     # Select primary valuation anchor metric & clear applicability summary
@@ -573,6 +616,9 @@ def build_valuation_analysis(
             app_summary = "盈利记录连续且非强周期行业，以 3-5 年 PE-TTM 历史分位为主锚点、PB-MRQ 为辅助锚点。"
         else:
             app_summary = "当前 PE 与 PB 历史估值样本均受限，请结合财报基本面谨慎评估。"
+
+    if bps_jump_note:
+        app_summary = f"{app_summary} 另：{bps_jump_note}"
 
     # 3. Deterministic financial red flags
     red_flags = evaluate_financial_red_flags(periods, industry_name=industry_name)
@@ -621,6 +667,7 @@ def build_valuation_analysis(
         is_historical=hist,
         current_price=current_price,
         total_market_cap_yi=total_mcap_yi,
+        float_market_cap_a_yi=float_mcap_a_yi,
         industry_name=industry_name,
         is_cyclical_industry=cyclical,
         latest_report_name=periods[0].report_name if periods else None,

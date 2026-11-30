@@ -417,6 +417,8 @@ class FundFlowRadarResponse(BaseModel):
     late_volume_disclaimer: str = (
         "尾盘温和放量指标未经历史验证（短周期分钟数据无法做5年样本外回测），请勿将其视为统计证实的买入信号。"
     )
+    upstream_failed: bool = False
+    upstream_error: str | None = None
     data_warnings: list[str] = Field(default_factory=list)
 
 
@@ -451,6 +453,8 @@ class SpeculativeRadarResponse(BaseModel):
     )
     lhb_latest_date: str | None = None
     items: list[SpeculativeStockItem] = Field(default_factory=list)
+    upstream_failed: bool = False
+    upstream_error: str | None = None
     data_warnings: list[str] = Field(default_factory=list)
 
 
@@ -505,6 +509,8 @@ class SubstitutesResponse(BaseModel):
     min_corr_threshold: float = 0.65
     min_avg_amount_20d_yi: float = 1.0
     items: list[SubstituteCandidate] = Field(default_factory=list)
+    upstream_failed: bool = False
+    upstream_error: str | None = None
     disclaimer: str = (
         "仅基于近60日与120日后复权收益率相关系数(均≥0.65)及流动性(20日日均成交≥1亿)筛选同行业/概念/ETF标的；"
         "历史走势相关不代表未来同步，跟风标的可能弱于龙头或正顶在阻力位下方，不构成投资建议。"
@@ -530,6 +536,8 @@ class FinancialPeriodItem(BaseModel):
     gross_margin_pct: float | None = None
     net_margin_pct: float | None = None
     roe_pct: float | None = None
+    roe_ttm_pct: float | None = None
+    roe_single_q_pct: float | None = None
     ocf_yi: float | None = None
     ocf_to_net_profit: float | None = None
     debt_ratio_pct: float | None = None
@@ -596,6 +604,10 @@ class ValuationAnalysisResponse(BaseModel):
     is_historical: bool = False
     current_price: float
     total_market_cap_yi: float | None = None
+    float_market_cap_a_yi: float | None = None
+    market_cap_scope: str = (
+        "total_market_cap_yi 为全股本总市值（含限售股与港股），float_market_cap_a_yi 为 A 股流通市值（与行情快照口径一致）。"
+    )
     industry_name: str = ""
     is_cyclical_industry: bool = False
     latest_report_name: str | None = None

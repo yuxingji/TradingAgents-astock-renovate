@@ -440,23 +440,39 @@ def build_substitutes(
             target_map[cand_code]["amount_yi"] = max(target_map[cand_code]["amount_yi"], amt_yi)
 
     # Industry boards (prioritize sub-industry rank 2 & 3 first)
+    used_fallback_sources: set[str] = set()
     ordered_ind = ind_boards[1:] + ind_boards[:1] if len(ind_boards) >= 2 else ind_boards
     for b in ordered_ind[:2]:
         for m in client.fetch_board_members_lite(b["code"], limit=60):
+            if m.get("source") and m["source"] != "push2":
+                used_fallback_sources.add(str(m["source"]))
             _register(m["code"], m["name"], "stock", f"行业:{b['name']}", float(m.get("amount_yi") or 0.0))
 
     # ALL precise concept boards (do NOT truncate at [:6] — e.g. CPO概念 ranks 7th on 中际旭创!)
     for b in con_boards:
         for m in client.fetch_board_members_lite(b["code"], limit=35):
+            if m.get("source") and m["source"] != "push2":
+                used_fallback_sources.add(str(m["source"]))
             _register(m["code"], m["name"], "stock", f"概念:{b['name']}", float(m.get("amount_yi") or 0.0))
 
     # Matching A-share sector ETFs (separate budget so ETFs never displace stocks!)
     etf_list = client.fetch_liquid_sector_etfs(max_pages=4)
+    for etf_row in etf_list[:1]:
+        if etf_row.get("source") and etf_row["source"] != "push2":
+            used_fallback_sources.add(str(etf_row["source"]))
     for etf, src_label in match_sector_etfs(industry_names, concept_names, etf_list, max_matches=max_etf_scan):
         _register(etf["code"], etf["name"], "etf", src_label, float(etf.get("amount_yi") or 0.0))
 
+    upstream_err = getattr(client, "last_push2_clist_error", None)
+    upstream_failed = False
     if not stock_pool and not etf_pool_map:
-        warnings.append("未能拉取到所属行业/概念成分股或行业ETF，候选池为空")
+        if upstream_err:
+            upstream_failed = True
+            warnings.append("行情源 push2 暂不可用（502），平替无法扫描")
+        else:
+            warnings.append("未能拉取到所属行业/概念成分股或行业ETF，候选池为空")
+    elif used_fallback_sources:
+        warnings.append("行情源 push2 暂不可用，已自动切换至备用数据源（东财数据中心/新浪/腾讯）完成平替扫描")
 
     # Separate scan budgets: up to `max_stock_scan` stocks + up to `max_etf_scan` ETFs
     stock_cands = sorted(
@@ -608,12 +624,14 @@ def build_substitutes(
         min_corr_threshold=min_corr,
         min_avg_amount_20d_yi=min_avg_amount_20d_yi,
         items=combined,
+        upstream_failed=upstream_failed,
+        upstream_error=str(upstream_err) if upstream_failed else None,
         data_warnings=warnings,
     )
 
     # Only cache when we actually scanned candidates and not all of them failed
     # (never poison the cache until next morning during a temporary upstream 502 outage)
-    if cache_obj is not None and len(to_scan) > 0 and failed_count < len(to_scan):
+    if cache_obj is not None and not upstream_failed and len(to_scan) > 0 and failed_count < len(to_scan):
         ttl = _compute_cache_ttl(hist)
         cache_obj.set(cache_key, full_resp.model_dump(), ttl_seconds=ttl)
 

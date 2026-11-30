@@ -398,3 +398,88 @@ def test_substitutes_does_not_cache_empty_scan_during_upstream_outage(tmp_path: 
     assert r.json()["candidates_scanned"] == 0
     # Must NOT have poisoned the cache key!
     assert cache.get("substitutes_v2:300308:latest") is None
+
+
+def test_substitutes_distinguishes_push2_upstream_502_from_empty_pool(tmp_path: Path):
+    rng = np.random.default_rng(17)
+    df_t = _make_series_df(rng.normal(0.0, 0.02, size=150), start_price=100.0, avg_amt_yi=20.0)
+    cache = SqliteTTLCache(tmp_path / "push2_502_cache.sqlite3")
+
+    class _Push2OutageStub:
+        def __init__(self):
+            self.cache = cache
+            self.last_push2_clist_error = "push2 clist 不可用: 502 Server Error: Bad Gateway"
+
+        def resolve_ticker(self, user_input: str):
+            return "300308", "中际旭创"
+
+        def fetch_quote(self, code: str, as_of_date: str | None = None):
+            return QuoteSnapshot(code=code, name=code, price=100.0)
+
+        def fetch_market_breadth_snapshot(self):
+            return {"advancing": 2500, "declining": 2200, "flat": 100, "total_amount_yi": 11000.0, "index_amounts_yi": {}}
+
+        def fetch_daily_kline(self, code: str, as_of_date: str | None = None, years: int = 2, **kwargs):
+            return df_t.copy(), False
+
+        def fetch_stock_boards(self, code: str):
+            return ([{"code": "BK0448", "name": "通信设备"}], [])
+
+        def fetch_board_members_lite(self, board_code: str, limit: int = 100):
+            return []
+
+        def fetch_liquid_sector_etfs(self, max_pages: int = 4):
+            return []
+
+    cfg = AppConfig(cache_db_path=tmp_path / "c.sqlite3", journal_db_path=tmp_path / "j.sqlite3")
+    app = create_app(config=cfg, data_client=_Push2OutageStub(), journal=PaperTradeJournal(cfg.journal_db_path))  # type: ignore[arg-type]
+    tc = TestClient(app)
+
+    r = tc.get("/api/substitutes?ticker=300308")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["upstream_failed"] is True
+    assert body["upstream_error"] and "502" in body["upstream_error"]
+    assert any("push2 暂不可用（502）" in w for w in body["data_warnings"])
+    assert not any("候选池为空" in w for w in body["data_warnings"])
+    assert cache.get("substitutes_v2:300308:latest") is None
+
+
+def test_radar_reports_upstream_failed_on_push2_502_and_sina_fallback(tmp_path: Path):
+    from renovate.analytics.radar import build_fund_flow_radar
+
+    class _RadarFallbackStub:
+        last_push2_clist_error = "push2 clist 不可用: 502 Server Error: Bad Gateway"
+
+        def fetch_sse_etf_shares_by_date(self, stat_date: str):
+            return {}
+
+        def fetch_szse_etf_share_latest(self, code: str):
+            return None, None, []
+
+        def fetch_etf_quotes_and_flows(self, codes: list[str]):
+            return {}
+
+        def fetch_board_fund_flows(self, board_fs: str, max_pages: int = 4):
+            if board_fs == "b:BK0500":
+                return [
+                    {
+                        "code": "300308",
+                        "name": "中际旭创",
+                        "price": 532.19,
+                        "change_pct": 3.11,
+                        "amount_yi": 349.94,
+                        "turnover_pct": 6.14,
+                        "volume_ratio": 1.0,
+                        "float_mcap_yi": 5907.0,
+                        "main_net_inflow_1d_yi": None,
+                        "main_net_inflow_5d_yi": None,
+                        "source": "sina_fallback",
+                    }
+                ]
+            return []
+
+    resp = build_fund_flow_radar(_RadarFallbackStub(), universe="csi300", include_late_volume=False)  # type: ignore[arg-type]
+    assert resp.upstream_failed is True
+    assert resp.heavyweight_total_scanned == 1
+    assert any("新浪行情" in w and "502" in w for w in resp.data_warnings)

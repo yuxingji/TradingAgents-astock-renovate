@@ -128,6 +128,128 @@ class AShareDataClient:
         self._em_last_call = 0.0
         # 5-minute negative cooldown when Eastmoney push2his drops connections
         self._em_kline_cooldown_until = 0.0
+        # 5-minute negative cooldown when Eastmoney push2 clist returns 5xx / drops connections
+        self._push2_clist_cooldown_until = 0.0
+        self.last_push2_clist_error: str | None = None
+
+    def _push2_clist_get(self, params: dict[str, Any], timeout: float = 12.0) -> requests.Response:
+        """Query Eastmoney push2 clist with multi-host failover & 5-minute negative cooldown on 5xx."""
+        if time.time() < self._push2_clist_cooldown_until:
+            raise RuntimeError(self.last_push2_clist_error or "push2 clist 冷却中（近期返回 502/故障）")
+        hosts = ("push2.eastmoney.com", "push2delay.eastmoney.com")
+        last_exc: Exception | None = None
+        for host in hosts:
+            try:
+                resp = self._em_get(
+                    f"https://{host}/api/qt/clist/get",
+                    params=params,
+                    timeout=timeout,
+                )
+                self.last_push2_clist_error = None
+                return resp
+            except Exception as exc:
+                last_exc = exc
+        self._push2_clist_cooldown_until = time.time() + 300.0
+        self.last_push2_clist_error = f"push2 clist 不可用: {last_exc}"
+        raise RuntimeError(self.last_push2_clist_error) from last_exc
+
+    def _fetch_tencent_batch_quotes(self, codes: list[str]) -> dict[str, dict[str, Any]]:
+        """Batch-fetch live quotes for up to N codes via Tencent qt.gtimg.cn (60 codes per request)."""
+        out: dict[str, dict[str, Any]] = {}
+        clean_codes = [c.strip() for c in codes if c and c.strip().isdigit() and len(c.strip()) == 6]
+        for i in range(0, len(clean_codes), 60):
+            chunk = clean_codes[i : i + 60]
+            syms = ",".join(f"{get_market_prefix(c)}{c}" for c in chunk)
+            try:
+                resp = self._session.get(
+                    f"https://qt.gtimg.cn/q={syms}",
+                    headers={"Referer": "https://gu.qq.com/"},
+                    timeout=10.0,
+                )
+                resp.encoding = "gbk"
+                for line in resp.text.splitlines():
+                    m = re.search(r'"([^"]+)"', line)
+                    if not m:
+                        continue
+                    parts = m.group(1).split("~")
+                    if len(parts) < 46:
+                        continue
+                    c = parts[2].strip()
+                    px = self._safe_float(parts[3], default=0.0)
+                    if not (c.isdigit() and len(c) == 6) or px <= 0:
+                        continue
+                    out[c] = {
+                        "code": c,
+                        "name": parts[1].strip() or c,
+                        "price": round(px, 2),
+                        "change_pct": round(self._safe_float(parts[32]), 2),
+                        # Tencent field 37 is turnover amount in 万元 -> /1e4 = 亿元
+                        "amount_yi": round(self._safe_float(parts[37]) / 10000.0, 2),
+                        "turnover_pct": round(self._safe_float(parts[38]), 2),
+                        "float_mcap_yi": round(self._safe_float(parts[44]), 1),
+                    }
+            except Exception as exc:
+                logger.warning("Tencent batch quote failed for chunk %d: %s", i, exc)
+        return out
+
+    def _fetch_sina_hq_node(
+        self,
+        node: str,
+        sort: str = "amount",
+        max_pages: int = 3,
+        page_size: int = 80,
+    ) -> list[dict[str, Any]]:
+        """Fetch live A-share / ETF list from Sina Market_Center.getHQNodeData (push2 fallback)."""
+        rows: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for page in range(1, max_pages + 1):
+            try:
+                resp = self._session.get(
+                    "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData",
+                    params={
+                        "page": str(page),
+                        "num": str(page_size),
+                        "sort": sort,
+                        "asc": "0",
+                        "node": node,
+                    },
+                    headers={"Referer": "https://finance.sina.com.cn/"},
+                    timeout=10.0,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                if not isinstance(data, list) or not data:
+                    break
+                for item in data:
+                    c = str(item.get("code") or "").strip()
+                    px = self._safe_float(item.get("trade"), default=0.0)
+                    if not (c.isdigit() and len(c) == 6) or c in seen or px <= 0:
+                        continue
+                    seen.add(c)
+                    rows.append(
+                        {
+                            "code": c,
+                            "name": str(item.get("name") or c).strip(),
+                            "price": round(px, 3 if node == "etf_hq_fund" else 2),
+                            "change_pct": round(self._safe_float(item.get("changepercent")), 2),
+                            # Sina amount is 元 -> /1e8 = 亿元; nmc is 万元 -> /1e4 = 亿元
+                            "amount_yi": round(self._safe_float(item.get("amount")) / 1e8, 2),
+                            "turnover_pct": round(self._safe_float(item.get("turnoverratio")), 2),
+                            "volume_ratio": 1.0,
+                            "float_mcap_yi": round(self._safe_float(item.get("nmc")) / 10000.0, 1),
+                            "main_net_inflow_1d_yi": None,
+                            "main_inflow_ratio_1d_pct": None,
+                            "main_net_inflow_5d_yi": None,
+                            "main_inflow_ratio_5d_pct": None,
+                            "source": "sina_fallback",
+                        }
+                    )
+                if len(data) < page_size:
+                    break
+            except Exception as exc:
+                logger.warning("Sina HQ node %s page %d failed: %s", node, page, exc)
+                break
+        return rows
 
     def _em_get(
         self,
@@ -1042,8 +1164,7 @@ class AShareDataClient:
         seen: set[str] = set()
         for page in range(1, max_pages + 1):
             try:
-                resp = self._em_get(
-                    "https://push2.eastmoney.com/api/qt/clist/get",
+                resp = self._push2_clist_get(
                     params={
                         "pn": str(page),
                         "pz": "100",
@@ -1089,6 +1210,7 @@ class AShareDataClient:
                             "main_inflow_ratio_5d_pct": round(self._safe_float(item.get("f165")), 2)
                             if item.get("f165") not in (None, "-")
                             else None,
+                            "source": "push2",
                         }
                     )
                 if len(diff) < 100:
@@ -1097,8 +1219,20 @@ class AShareDataClient:
                 logger.warning("Board fund flow fetch failed for %s page %d: %s", board_fs, page, exc)
                 break
 
+        # Tier-2 failover: Sina Market_Center (`hs300` / `zhishu_000016`) when Eastmoney push2 is down (502)
+        if not rows:
+            sina_node = {"b:BK0500": "hs300", "b:BK0611": "zhishu_000016"}.get(board_fs)
+            if sina_node:
+                rows = self._fetch_sina_hq_node(
+                    node=sina_node,
+                    sort="amount",
+                    max_pages=max_pages if sina_node == "hs300" else 1,
+                    page_size=80,
+                )
+
         if rows:
-            self.cache.set(cache_key, rows, ttl_seconds=180)
+            ttl = 180 if rows[0].get("source") == "push2" else 120
+            self.cache.set(cache_key, rows, ttl_seconds=ttl)
         return rows
 
     def fetch_intraday_m5_bars(self, code: str, count: int = 240) -> list[dict[str, Any]]:
@@ -1220,8 +1354,7 @@ class AShareDataClient:
             return cached
 
         try:
-            resp = self._em_get(
-                "https://push2.eastmoney.com/api/qt/clist/get",
+            resp = self._push2_clist_get(
                 params={
                     "pn": "1",
                     "pz": str(limit),
@@ -1259,14 +1392,20 @@ class AShareDataClient:
                         "main_net_inflow_5d_yi": round(self._safe_float(item.get("f164")) / 1e8, 2)
                         if item.get("f164") not in (None, "-")
                         else None,
+                        "source": "push2",
                     }
                 )
             if rows:
                 self.cache.set(cache_key, rows, ttl_seconds=180)
-            return rows
+                return rows
         except Exception as exc:
-            logger.warning("High-turnover movers fetch failed: %s", exc)
-            return []
+            logger.warning("High-turnover movers push2 fetch failed: %s", exc)
+
+        # Tier-2 failover: Sina Market_Center sorted by turnoverratio
+        fallback = self._fetch_sina_hq_node("hs_a", sort="turnoverratio", max_pages=1, page_size=min(limit, 80))
+        if fallback:
+            self.cache.set(cache_key, fallback, ttl_seconds=120)
+        return fallback
 
     # ------------------------------------------------------------------
     # Batch 5: Industry / Concept Boards & Sector ETF Pool (Substitutes)
@@ -1322,60 +1461,108 @@ class AShareDataClient:
         return industry, concept
 
     def fetch_board_members_lite(self, board_code: str, limit: int = 100) -> list[dict[str, Any]]:
-        """Fetch top liquid constituents of an Eastmoney board (`BKxxxx`) sorted by turnover."""
+        """Fetch top liquid constituents of an Eastmoney board (`BKxxxx`) sorted by turnover.
+
+        Failover chain:
+        1. Eastmoney push2 clist (`push2.eastmoney.com` / `push2delay.eastmoney.com` with 5m cooldown on 5xx).
+        2. Eastmoney Datacenter `RPT_F10_CORETHEME_BOARDTYPE` (`NEW_BOARD_CODE="BKxxxx"`)
+           enriched & turnover-sorted via Tencent batch quote (`qt.gtimg.cn`).
+        """
         cache_key = f"board_members_lite:{board_code}:{limit}"
         cached = self.cache.get(cache_key)
         if cached is not None:
             return cached
 
         rows: list[dict[str, Any]] = []
-        last_exc: Exception | None = None
-        for attempt in range(2):
-            try:
-                if attempt > 0:
-                    time.sleep(0.5)
-                resp = self._em_get(
-                    "https://push2.eastmoney.com/api/qt/clist/get",
-                    params={
-                        "pn": "1",
-                        "pz": str(min(limit, 100)),
-                        "po": "1",
-                        "np": "1",
-                        "fltt": "2",
-                        "invt": "2",
-                        "fid": "f6",
-                        "fs": f"b:{board_code}",
-                        "fields": "f12,f14,f2,f3,f6,f8",
-                        "ut": _EM_UT,
-                    },
-                    timeout=12.0,
+        try:
+            resp = self._push2_clist_get(
+                params={
+                    "pn": "1",
+                    "pz": str(min(limit, 100)),
+                    "po": "1",
+                    "np": "1",
+                    "fltt": "2",
+                    "invt": "2",
+                    "fid": "f6",
+                    "fs": f"b:{board_code}",
+                    "fields": "f12,f14,f2,f3,f6,f8",
+                    "ut": _EM_UT,
+                },
+                timeout=12.0,
+            )
+            diff = (resp.json().get("data") or {}).get("diff") or []
+            for item in diff:
+                c = str(item.get("f12") or "").strip()
+                px = self._safe_float(item.get("f2"), default=0.0)
+                if not (c.isdigit() and len(c) == 6) or px <= 0:
+                    continue
+                rows.append(
+                    {
+                        "code": c,
+                        "name": str(item.get("f14") or c).strip(),
+                        "price": round(px, 2),
+                        "change_pct": round(self._safe_float(item.get("f3")), 2),
+                        "amount_yi": round(self._safe_float(item.get("f6")) / 1e8, 2),
+                        "turnover_pct": round(self._safe_float(item.get("f8")), 2),
+                        "source": "push2",
+                    }
                 )
-                diff = (resp.json().get("data") or {}).get("diff") or []
-                for item in diff:
-                    c = str(item.get("f12") or "").strip()
-                    px = self._safe_float(item.get("f2"), default=0.0)
-                    if not (c.isdigit() and len(c) == 6) or px <= 0:
-                        continue
-                    rows.append(
-                        {
-                            "code": c,
-                            "name": str(item.get("f14") or c).strip(),
-                            "price": round(px, 2),
-                            "change_pct": round(self._safe_float(item.get("f3")), 2),
-                            "amount_yi": round(self._safe_float(item.get("f6")) / 1e8, 2),
-                            "turnover_pct": round(self._safe_float(item.get("f8")), 2),
-                        }
-                    )
-                if rows:
-                    self.cache.set(cache_key, rows, ttl_seconds=3600 * 6)
+            if rows:
+                self.cache.set(cache_key, rows, ttl_seconds=3600 * 6)
                 return rows
-            except Exception as exc:
-                last_exc = exc
-        logger.warning("Board members fetch failed for %s: %s", board_code, last_exc)
+        except Exception as exc:
+            logger.warning("Board members push2 fetch failed for %s: %s", board_code, exc)
+
+        # Tier-2 failover: Datacenter RPT_F10_CORETHEME_BOARDTYPE + Tencent batch quote
+        try:
+            resp_dc = self._em_get(
+                _EM_DATACENTER_URL,
+                params={
+                    "reportName": "RPT_F10_CORETHEME_BOARDTYPE",
+                    "columns": "SECURITY_CODE,SECURITY_NAME_ABBR",
+                    "filter": f'(NEW_BOARD_CODE="{board_code}")',
+                    "pageNumber": "1",
+                    "pageSize": "180",
+                    "source": "WEB",
+                    "client": "WEB",
+                },
+                timeout=12.0,
+            )
+            dc_data = (resp_dc.json().get("result") or {}).get("data") or []
+            dc_members: dict[str, str] = {}
+            for item in dc_data:
+                c = str(item.get("SECURITY_CODE") or "").strip()
+                nm = str(item.get("SECURITY_NAME_ABBR") or c).strip()
+                if c.isdigit() and len(c) == 6 and c not in dc_members:
+                    dc_members[c] = nm
+            if dc_members:
+                quotes = self._fetch_tencent_batch_quotes(list(dc_members.keys()))
+                for c, nm in dc_members.items():
+                    q = quotes.get(c)
+                    if q is not None:
+                        rows.append({**q, "name": q.get("name") or nm, "source": "datacenter_tencent"})
+                    else:
+                        rows.append(
+                            {
+                                "code": c,
+                                "name": nm,
+                                "price": 0.0,
+                                "change_pct": 0.0,
+                                "amount_yi": 0.0,
+                                "turnover_pct": 0.0,
+                                "source": "datacenter_tencent",
+                            }
+                        )
+                rows.sort(key=lambda x: float(x.get("amount_yi") or 0.0), reverse=True)
+                rows = rows[:limit]
+                if rows:
+                    self.cache.set(cache_key, rows, ttl_seconds=3600 * 2)
+        except Exception as exc:
+            logger.warning("Board members datacenter fallback failed for %s: %s", board_code, exc)
         return rows
 
     def fetch_liquid_sector_etfs(self, max_pages: int = 3) -> list[dict[str, Any]]:
-        """Fetch liquid A-share ETFs from Eastmoney push2 sorted by turnover (cached 6h)."""
+        """Fetch liquid A-share ETFs sorted by turnover (push2 -> Sina etf_hq_fund failover)."""
         cache_key = f"liquid_sector_etfs:{max_pages}"
         cached = self.cache.get(cache_key)
         if cached is not None:
@@ -1385,8 +1572,7 @@ class AShareDataClient:
         seen: set[str] = set()
         for page in range(1, max_pages + 1):
             try:
-                resp = self._em_get(
-                    "https://push2.eastmoney.com/api/qt/clist/get",
+                resp = self._push2_clist_get(
                     params={
                         "pn": str(page),
                         "pz": "100",
@@ -1419,16 +1605,22 @@ class AShareDataClient:
                             "change_pct": round(self._safe_float(item.get("f3")), 2),
                             "amount_yi": amt_yi,
                             "turnover_pct": round(self._safe_float(item.get("f8")), 2),
+                            "source": "push2",
                         }
                     )
                 if len(diff) < 100:
                     break
             except Exception as exc:
-                logger.warning("Liquid ETF list page %d failed: %s", page, exc)
+                logger.warning("Liquid ETF list push2 page %d failed: %s", page, exc)
                 break
 
+        # Tier-2 failover: Sina Market_Center `etf_hq_fund` sorted by amount desc
+        if not rows:
+            rows = self._fetch_sina_hq_node("etf_hq_fund", sort="amount", max_pages=max_pages, page_size=80)
+
         if rows:
-            self.cache.set(cache_key, rows, ttl_seconds=3600 * 6)
+            ttl = 3600 * 6 if rows[0].get("source") == "push2" else 3600 * 2
+            self.cache.set(cache_key, rows, ttl_seconds=ttl)
         return rows
 
     # ------------------------------------------------------------------
@@ -1546,7 +1738,9 @@ class AShareDataClient:
             if rd not in cf_map:
                 cf_map[rd] = row
 
-        out: list[dict[str, Any]] = []
+        all_periods: list[dict[str, Any]] = []
+        raw_np_by_rd: dict[str, float] = {}
+        raw_eq_by_rd: dict[str, float] = {}
         seen_rd: set[str] = set()
         for row in raw_bundle.get("main") or []:
             nd = _norm_date(row.get("NOTICE_DATE"))
@@ -1561,6 +1755,12 @@ class AShareDataClient:
             np_val = self._safe_opt_float(row.get("PARENTNETPROFIT"))
             ded_val = self._safe_opt_float(row.get("KCFJCXSYJLR"))
             ocf_val = self._safe_opt_float(cf.get("NETCASH_OPERATE"))
+            eq_val = self._safe_opt_float(bal.get("TOTAL_EQUITY"))
+
+            if np_val is not None:
+                raw_np_by_rd[rd] = np_val
+            if eq_val is not None and eq_val > 0:
+                raw_eq_by_rd[rd] = eq_val
 
             rev_yi = round(rev / 1e8, 2) if rev is not None else None
             np_yi = round(np_val / 1e8, 2) if np_val is not None else None
@@ -1570,7 +1770,7 @@ class AShareDataClient:
             if ocf_val is not None and np_val is not None and np_val > 0:
                 ocf_ratio = round(ocf_val / np_val, 2)
 
-            out.append(
+            all_periods.append(
                 {
                     "report_date": rd,
                     "notice_date": nd,
@@ -1584,6 +1784,8 @@ class AShareDataClient:
                     "gross_margin_pct": self._round_opt(row.get("XSMLL"), 2),
                     "net_margin_pct": self._round_opt(row.get("XSJLL"), 2),
                     "roe_pct": self._round_opt(row.get("ROEJQ"), 2),
+                    "roe_ttm_pct": None,
+                    "roe_single_q_pct": None,
                     "ocf_yi": ocf_yi,
                     "ocf_to_net_profit": ocf_ratio,
                     "debt_ratio_pct": self._round_opt(bal.get("DEBT_ASSET_RATIO"), 2),
@@ -1592,11 +1794,62 @@ class AShareDataClient:
                     "bps": self._round_opt(row.get("BPS"), 3),
                 }
             )
-            if len(out) >= max_periods:
-                break
 
-        out.sort(key=lambda x: x["report_date"], reverse=True)
-        return out
+        # Compute comparable ROE_TTM (trailing 12 months) and single-quarter ROE strictly from PIT-visible periods
+        _prev_q_mmdd = {"06-30": "03-31", "09-30": "06-30", "12-31": "09-30"}
+        for item in all_periods:
+            rd = item["report_date"]
+            if len(rd) != 10:
+                continue
+            yr = int(rd[:4])
+            mmdd = rd[5:]
+            cur_np = raw_np_by_rd.get(rd)
+            cur_eq = raw_eq_by_rd.get(rd)
+
+            # 1. ROE_TTM
+            if mmdd == "12-31":
+                if item["roe_pct"] is not None:
+                    item["roe_ttm_pct"] = item["roe_pct"]
+                elif cur_np is not None and cur_eq is not None:
+                    prev_eq = raw_eq_by_rd.get(f"{yr - 1}-12-31")
+                    avg_eq = (cur_eq + prev_eq) / 2.0 if prev_eq else cur_eq
+                    if avg_eq > 0:
+                        item["roe_ttm_pct"] = round(cur_np / avg_eq * 100.0, 2)
+            else:
+                prev_ann_rd = f"{yr - 1}-12-31"
+                prev_same_rd = f"{yr - 1}-{mmdd}"
+                if (
+                    cur_np is not None
+                    and prev_ann_rd in raw_np_by_rd
+                    and prev_same_rd in raw_np_by_rd
+                    and cur_eq is not None
+                ):
+                    np_ttm = cur_np + raw_np_by_rd[prev_ann_rd] - raw_np_by_rd[prev_same_rd]
+                    prev_eq = raw_eq_by_rd.get(prev_same_rd)
+                    avg_eq = (cur_eq + prev_eq) / 2.0 if prev_eq else cur_eq
+                    if avg_eq > 0:
+                        item["roe_ttm_pct"] = round(np_ttm / avg_eq * 100.0, 2)
+
+            # 2. Single-quarter ROE
+            if mmdd == "03-31":
+                if item["roe_pct"] is not None:
+                    item["roe_single_q_pct"] = item["roe_pct"]
+                elif cur_np is not None and cur_eq is not None:
+                    prev_eq = raw_eq_by_rd.get(f"{yr - 1}-12-31")
+                    avg_eq = (cur_eq + prev_eq) / 2.0 if prev_eq else cur_eq
+                    if avg_eq > 0:
+                        item["roe_single_q_pct"] = round(cur_np / avg_eq * 100.0, 2)
+            elif mmdd in _prev_q_mmdd and cur_np is not None and cur_eq is not None:
+                prev_q_rd = f"{yr}-{_prev_q_mmdd[mmdd]}"
+                if prev_q_rd in raw_np_by_rd:
+                    np_q = cur_np - raw_np_by_rd[prev_q_rd]
+                    prev_q_eq = raw_eq_by_rd.get(prev_q_rd)
+                    avg_q_eq = (cur_eq + prev_q_eq) / 2.0 if prev_q_eq else cur_eq
+                    if avg_q_eq > 0:
+                        item["roe_single_q_pct"] = round(np_q / avg_q_eq * 100.0, 2)
+
+        all_periods.sort(key=lambda x: x["report_date"], reverse=True)
+        return all_periods[:max_periods]
 
     def fetch_valuation_history(
         self,
@@ -1613,7 +1866,7 @@ class AShareDataClient:
         cutoff_dt = datetime.strptime(cutoff, "%Y-%m-%d").date()
         start_str = (cutoff_dt - timedelta(days=int(years * 366))).strftime("%Y-%m-%d")
 
-        cache_key = f"val_hist_v1:{code}"
+        cache_key = f"val_hist_v2:{code}"
         all_rows: list[dict[str, Any]] | None = self.cache.get(cache_key)
         if all_rows is None:
             all_rows = []
@@ -1623,7 +1876,10 @@ class AShareDataClient:
                     j = self._query_datacenter(
                         "RPT_VALUEANALYSIS_DET",
                         code,
-                        columns="TRADE_DATE,CLOSE_PRICE,PE_TTM,PB_MRQ,PS_TTM,PCF_OCF_TTM,TOTAL_MARKET_CAP,BOARD_NAME",
+                        columns=(
+                            "TRADE_DATE,CLOSE_PRICE,PE_TTM,PB_MRQ,PS_TTM,PCF_OCF_TTM,"
+                            "TOTAL_MARKET_CAP,NOTLIMITED_MARKETCAP_A,BOARD_NAME"
+                        ),
                         sort_columns="TRADE_DATE",
                         page_number=page,
                         page_size=500,
@@ -1638,6 +1894,7 @@ class AShareDataClient:
                             continue
                         seen_dates.add(dt)
                         mcap = self._safe_opt_float(item.get("TOTAL_MARKET_CAP"))
+                        float_mcap_a = self._safe_opt_float(item.get("NOTLIMITED_MARKETCAP_A"))
                         all_rows.append(
                             {
                                 "date": dt,
@@ -1647,6 +1904,7 @@ class AShareDataClient:
                                 "ps_ttm": self._round_opt(item.get("PS_TTM"), 3),
                                 "pcf_ocf_ttm": self._round_opt(item.get("PCF_OCF_TTM"), 3),
                                 "total_mcap_yi": round(mcap / 1e8, 2) if mcap is not None else None,
+                                "float_mcap_a_yi": round(float_mcap_a / 1e8, 2) if float_mcap_a is not None else None,
                                 "board_name": str(item.get("BOARD_NAME") or "").strip(),
                             }
                         )
