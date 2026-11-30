@@ -1704,7 +1704,7 @@ function renderRadarCore(r) {
   const hwDeg = $("hw-degraded");
   hwDeg.textContent = degraded
     ? rows.length
-      ? "东财行情源暂不可用，已改用备用行情：主力净流入、量比暂缺，排序不按资金流。"
+      ? "东财行情源暂不可用，已改用备用行情：主力净流入、量比暂缺，当前按成交额排序。"
       : "东财行情源暂不可用，权重股列表暂时拉不到。"
     : "";
   hwDeg.classList.toggle("hidden", !degraded);
