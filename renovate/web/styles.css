@@ -491,3 +491,7 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
 .fineprint.warn { color: var(--warn); }
 .unverified { color: var(--warn); border: 1px solid rgba(217, 164, 65, 0.4); border-radius: 2px; padding: 0 3px; margin-left: 2px; font-size: 10px; }
 @media (max-width: 1240px) { .val-grid { grid-template-columns: 1fr; } }
+
+/* Fallback-feed notice */
+.r-degraded { color: var(--warn); font-size: 11px; margin: 0 0 8px; }
+.seg.disabled { opacity: 0.4; pointer-events: none; }

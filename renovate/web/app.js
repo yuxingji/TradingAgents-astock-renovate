@@ -574,7 +574,7 @@ function renderValuation() {
       <td class="num mono">${yi(p.deduct_profit_yi)} ${yoy(p.deduct_profit_yoy_pct)}</td>
       <td class="num mono">${pct(p.gross_margin_pct)}</td>
       <td class="num mono">${pct(p.net_margin_pct)}</td>
-      <td class="num mono">${pct(p.roe_pct)}</td>
+      <td class="num mono">${pct(num(p.roe_ttm_pct) ? p.roe_ttm_pct : p.roe_pct)}${num(p.roe_single_q_pct) ? `<small>单季 ${fx(p.roe_single_q_pct, 1)}%</small>` : ""}</td>
       <td class="num mono ${num(p.ocf_to_net_profit) && p.ocf_to_net_profit < 0.5 ? "warn" : ""}">${num(p.ocf_to_net_profit) ? `${fx(p.ocf_to_net_profit, 2)}x` : "—"}</td>
       <td class="num mono">${pct(p.debt_ratio_pct)}</td>
     </tr>`
@@ -599,7 +599,13 @@ function renderValuation() {
     : "";
 
   const pePrimary = d.primary_anchor_metric === "PE_TTM";
-  const extra = [num(d.ps_ttm) ? `PS-TTM ${fx(d.ps_ttm, 2)}x` : "", num(d.pcf_ocf_ttm) ? `PCF ${fx(d.pcf_ocf_ttm, 1)}x` : ""].filter(Boolean).join(" · ");
+  const extra = [
+    num(d.total_market_cap_yi) ? `总市值 ${fx(d.total_market_cap_yi, 0)} 亿${num(d.float_market_cap_a_yi) ? `（A 股流通 ${fx(d.float_market_cap_a_yi, 0)}）` : ""}` : "",
+    num(d.ps_ttm) ? `PS-TTM ${fx(d.ps_ttm, 2)}x` : "",
+    num(d.pcf_ocf_ttm) ? `PCF ${fx(d.pcf_ocf_ttm, 1)}x` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
   box.innerHTML = `
     <div class="val-top">
       <div class="val-summary">${esc(clean(d.anchor_applicability_summary))}</div>
@@ -614,9 +620,9 @@ function renderValuation() {
       </div>
     </div>
     ${flags ? `<div class="val-h">财报红旗</div><div class="val-flags">${flags}</div>` : ""}
-    <div class="val-h">财报 <span class="muted">亿元 · 同比 · 报告期累计口径</span></div>
+    <div class="val-h">财报 <span class="muted">亿元 · 同比 · 金额与利润率为报告期累计口径，ROE 为滚动 12 个月</span></div>
     <table class="table val-fin">
-      <thead><tr><th>报告期</th><th class="num">营收</th><th class="num">归母净利</th><th class="num">扣非净利</th><th class="num">毛利率</th><th class="num">净利率</th><th class="num">ROE</th><th class="num">现金流/净利</th><th class="num">负债率</th></tr></thead>
+      <thead><tr><th>报告期</th><th class="num">营收</th><th class="num">归母净利</th><th class="num">扣非净利</th><th class="num">毛利率</th><th class="num">净利率</th><th class="num" title="滚动 12 个月；单季未年化">ROE TTM</th><th class="num">现金流/净利</th><th class="num">负债率</th></tr></thead>
       <tbody>${fin || '<tr class="r-empty"><td colspan="9">截至该日没有已公告的财报。</td></tr>'}</tbody>
     </table>
     <p class="fineprint">${esc(clean(d.pit_alignment_note))}</p>
@@ -704,7 +710,7 @@ function renderSubs() {
   else items.sort((a, b) => b.corr120 - a.corr120 || b.corr60 - a.corr60);
 
   if (!items.length) {
-    empty(d.items.length ? "没有 1 手更便宜的候选。" : `相关性 ≥ ${fx(d.min_corr_threshold, 2)} 且日均成交 ≥ ${fx(d.min_avg_amount_20d_yi, 0)} 亿的候选为 0。`);
+    empty(d.upstream_failed ? "行情源暂不可用，平替无法扫描，稍后再试。" : d.items.length ? "没有 1 手更便宜的候选。" : `相关性 ≥ ${fx(d.min_corr_threshold, 2)} 且日均成交 ≥ ${fx(d.min_avg_amount_20d_yi, 0)} 亿的候选为 0。`);
   } else {
     tb.innerHTML = items
       .map((x) => {
@@ -1693,6 +1699,16 @@ function renderRadarCore(r) {
     .join(" ");
 
   const rows = r.heavyweight_flows;
+  // push2 down: rows come from a fallback feed without fund-flow or volume-ratio fields.
+  const degraded = !!r.upstream_failed;
+  const hwDeg = $("hw-degraded");
+  hwDeg.textContent = degraded
+    ? rows.length
+      ? "东财行情源暂不可用，已改用备用行情：主力净流入、量比暂缺，排序不按资金流。"
+      : "东财行情源暂不可用，权重股列表暂时拉不到。"
+    : "";
+  hwDeg.classList.toggle("hidden", !degraded);
+  $("hw-sort").classList.toggle("disabled", degraded);
   if (!rows.length) {
     radarLoading("hw-tbody", 10, radar.sort === "quiet_accumulation" ? "当前没有符合条件的股票。" : "暂无数据。");
   } else {
@@ -1708,7 +1724,7 @@ function renderRadarCore(r) {
         <td class="muted">${esc((x.universes || []).join(" / "))}</td>
         <td class="num ${dirCls(x.change_pct)}">${sgn(x.change_pct, 2)}</td>
         <td class="num">${fx(x.amount_yi, 1)}</td>
-        <td class="num">${fx(x.volume_ratio)}</td>
+        <td class="num">${degraded ? "—" : fx(x.volume_ratio)}</td>
         <td class="num ${dirCls(x.main_net_inflow_1d_yi)}">${yi(x.main_net_inflow_1d_yi)}</td>
         <td class="num ${dirCls(x.main_net_inflow_5d_yi)}">${yi(x.main_net_inflow_5d_yi)}</td>
         <td class="num ${dirCls(x.main_inflow_ratio_5d_pct)}">${sgn(x.main_inflow_ratio_5d_pct, 1)}</td>
@@ -1731,6 +1747,10 @@ function renderRadarCore(r) {
 function renderRadarSpec(s) {
   $("radar-time").textContent = `更新 ${String(s.generated_at).slice(5, 16)}`;
   $("spec-warning").textContent = clean(s.risk_warning);
+  const specFeed = (s.data_warnings || []).find((w) => w.includes("push2"));
+  const specDeg = $("spec-degraded");
+  specDeg.textContent = s.upstream_failed ? "东财行情源暂不可用，高换手列表暂时拉不到。" : specFeed ? "东财行情源暂不可用，高换手列表已改用备用行情。" : "";
+  specDeg.classList.toggle("hidden", !(s.upstream_failed || specFeed));
   if (!s.items.length) {
     radarLoading("spec-tbody", 8, "暂无数据。");
   } else {
