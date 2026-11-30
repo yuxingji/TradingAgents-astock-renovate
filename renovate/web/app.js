@@ -351,6 +351,7 @@ function renderSide(data) {
   if (limitPct >= 20) why.push(`±${limitPct}% 板块，跳空可能穿越止损`);
   }
   $("cap-why").innerHTML = why.join("<br/>");
+  renderLotBox();
 
   renderPatterns(risk);
   renderChipKpis(data);
@@ -376,6 +377,221 @@ function renderBackendCap(ps, w, why) {
     const stress = num(ps.stress_loss_at_cap_pct) && cap > 0 ? `；满上限时极端亏损约 <b>${fx(ps.stress_loss_at_cap_pct)}%</b> 总资金` : "";
     why.push(`±${ps.board_limit_pct}% 板块，回测止损滑点最差 <b>${fx(ps.empirical_worst_slippage_pct, 1)}%</b>${stress}`);
   }
+}
+
+/* ---------------- Account size & lot math (browser only) ---------------- */
+
+// Total account (holdings + cash) lives only in localStorage; it is never sent to the server.
+const EQUITY_KEY = "cyq_equity_wan";
+const getEquity = () => {
+  const v = Number(localStorage.getItem(EQUITY_KEY));
+  return v > 0 ? v * 1e4 : null;
+};
+const fmtYuan = (v) => (num(v) ? `¥${Math.round(v).toLocaleString("en-US")}` : "—");
+
+// Exchange lot rules: each order needs ≥ minLot shares; size grows by `step`.
+// capPct / riskPct are percentages; riskPct already includes slippage.
+function lotPlan({ price, minLot, step, capPct, riskPct, equity, budgetPct = 1 }) {
+  if (!(price > 0) || !(minLot > 0)) return null;
+  const lotCost = price * minLot;
+  const out = { lotCost, minLot, step };
+  if (!(equity > 0)) return out;
+  const capAmt = (equity * Math.max(capPct || 0, 0)) / 100;
+  const maxShares = capAmt < lotCost ? 0 : minLot + Math.floor((capAmt - lotCost) / (price * step)) * step;
+  out.lotPct = (lotCost / equity) * 100;
+  out.overCap = num(capPct) && out.lotPct > capPct;
+  out.maxShares = maxShares;
+  out.orders = Math.floor(maxShares / minLot);
+  if (num(riskPct)) {
+    out.lotLoss = (lotCost * riskPct) / 100;
+    out.lotLossPct = (out.lotLoss / equity) * 100;
+    out.overBudget = out.lotLossPct > budgetPct + 1e-9;
+  }
+  return out;
+}
+
+function renderLotBox() {
+  const box = $("lot-box");
+  const data = state.analysis;
+  const ps = data && data.risk && data.risk.position_sizing;
+  const price = data && data.quote && data.quote.price;
+  if (!ps || !(price > 0)) {
+    box.innerHTML = "";
+    return;
+  }
+  const equity = getEquity();
+  const lv = computeLevels(data);
+  const riskPct = num(ps.effective_risk_dist_pct) ? ps.effective_risk_dist_pct : num(lv.down) ? lv.down * 100 : null;
+  const p = lotPlan({
+    price,
+    minLot: ps.min_lot_shares || 100,
+    step: ps.lot_step_shares || 100,
+    capPct: ps.max_position_pct,
+    riskPct,
+    equity,
+    budgetPct: ps.risk_per_trade_pct || 1,
+  });
+  if (!p) {
+    box.innerHTML = "";
+    return;
+  }
+  const stepTxt = p.step === 1 ? `${p.minLot} 股起，1 股递增` : `${p.minLot} 股`;
+  const rows = [`<div class="lot-row"><span class="muted">1 手</span><span class="mono">${fmtYuan(p.lotCost)}<small>${stepTxt}</small></span></div>`];
+  if (equity) {
+    rows.push(
+      `<div class="lot-row ${p.overCap ? "bad" : ""}"><span class="muted">1 手占总资金</span><span class="mono">${fx(p.lotPct, 1)}%<small>上限 ${fx(ps.max_position_pct, 1)}%</small></span></div>`
+    );
+    if (num(p.lotLossPct)) {
+      rows.push(
+        `<div class="lot-row ${p.overBudget ? "bad" : ""}"><span class="muted">1 手止损亏损</span><span class="mono">${fmtYuan(p.lotLoss)} · ${fx(p.lotLossPct, 2)}%<small>预算 ${fx(ps.risk_per_trade_pct || 1, 0)}%</small></span></div>`
+      );
+    }
+    const sizeTxt =
+      p.maxShares > 0 ? `${p.maxShares.toLocaleString("en-US")} 股${p.orders >= 2 ? ` · 可分 ${p.orders} 笔` : " · 只能一次买入"}` : "0 股";
+    rows.push(`<div class="lot-row ${p.maxShares === 0 && ps.max_position_pct > 0 ? "bad" : ""}"><span class="muted">上限内可买</span><span class="mono">${sizeTxt}</span></div>`);
+    if (p.maxShares === 0 && ps.max_position_pct > 0) {
+      rows.push(`<div class="lot-row"><span></span><button class="link-btn" id="lot-subs-link">同板块平替 →</button></div>`);
+    }
+  }
+  box.innerHTML = rows.join("");
+  const link = $("lot-subs-link");
+  if (link) link.addEventListener("click", () => switchTab("subs"));
+  // One lot does not fit the cap: start the substitute scan in the background.
+  if (equity && p.maxShares === 0 && ps.max_position_pct > 0) loadSubs();
+}
+
+/* ---------------- Substitutes ---------------- */
+
+const subs = { key: null, data: null, loading: false, ctrl: null, sort: "corr120", cheaper: false };
+
+const subsKey = () => (state.analysis ? `${state.analysis.code}|${$("date-input").value.trim()}` : null);
+
+async function loadSubs(force = false) {
+  const key = subsKey();
+  if (!key) return;
+  if (!force && subs.key === key && (subs.data || subs.loading)) return;
+  if (subs.ctrl) subs.ctrl.abort();
+  const ctrl = new AbortController();
+  Object.assign(subs, { key, data: null, loading: true, ctrl, error: null });
+  renderSubs();
+  const [code, asOf] = key.split("|");
+  const params = new URLSearchParams({ ticker: code, limit: "30" });
+  if (asOf) params.set("as_of_date", asOf);
+  try {
+    const resp = await fetch(`/api/substitutes?${params}`, { signal: ctrl.signal });
+    const body = await resp.json();
+    if (subs.key !== key) return;
+    if (!resp.ok) throw new Error(body.detail || "平替检索失败");
+    subs.data = body;
+  } catch (err) {
+    if (err.name === "AbortError" || subs.key !== key) return;
+    subs.error = err.message;
+  } finally {
+    if (subs.key === key) {
+      subs.loading = false;
+      subs.ctrl = null;
+      renderSubs();
+    }
+  }
+}
+
+function resetSubsIfStale() {
+  if (subs.key && subs.key !== subsKey()) {
+    if (subs.ctrl) subs.ctrl.abort();
+    Object.assign(subs, { key: null, data: null, loading: false, ctrl: null, error: null });
+    $("subs-count").textContent = "";
+    renderSubs();
+  }
+}
+
+function renderSubs() {
+  const tb = $("subs-tbody");
+  const meta = $("subs-meta");
+  const note = $("subs-note");
+  const equity = getEquity();
+  $("subs-acct-th").textContent = equity ? "上限内可买" : "起买 / 步长";
+  const empty = (msg) => {
+    tb.innerHTML = `<tr class="r-empty"><td colspan="11">${msg}</td></tr>`;
+  };
+  if (subs.loading) {
+    meta.textContent = "";
+    note.textContent = "";
+    return empty("扫描中，约 10–20 秒…");
+  }
+  if (subs.error) {
+    meta.textContent = "";
+    note.textContent = "";
+    return empty(esc(subs.error));
+  }
+  const d = subs.data;
+  if (!d) {
+    meta.textContent = "";
+    note.textContent = "";
+    return empty("打开此页时扫描同行业、概念与行业 ETF，约 10–20 秒。");
+  }
+  $("subs-count").textContent = d.items.length ? String(d.items.length) : "";
+  meta.textContent = `${d.name} 1 手 ${fmtYuan(d.target_min_lot_cost_yuan)} · 扫描 ${d.candidates_scanned} · 通过 ${d.candidates_passed} · ${d.as_of_date}`;
+
+  let items = d.items.slice();
+  if (subs.cheaper) items = items.filter((x) => x.min_lot_cost_yuan < d.target_min_lot_cost_yuan);
+  const rrKey = (x) => (num(x.risk_reward_ratio) ? x.risk_reward_ratio : -1);
+  if (subs.sort === "lot") items.sort((a, b) => a.min_lot_cost_yuan - b.min_lot_cost_yuan || b.corr120 - a.corr120);
+  else if (subs.sort === "rr") items.sort((a, b) => rrKey(b) - rrKey(a) || b.corr120 - a.corr120);
+  else items.sort((a, b) => b.corr120 - a.corr120 || b.corr60 - a.corr60);
+
+  if (!items.length) {
+    empty(d.items.length ? "没有 1 手更便宜的候选。" : `相关性 ≥ ${fx(d.min_corr_threshold, 2)} 且日均成交 ≥ ${fx(d.min_avg_amount_20d_yi, 0)} 亿的候选为 0。`);
+  } else {
+    tb.innerHTML = items
+      .map((x) => {
+        const pxd = x.asset_type === "etf" ? 3 : 2;
+        const src = (x.sources || []).map((s) => clean(s).replace(/^(行业|概念|行业ETF):/, "")).slice(0, 2).join(" · ");
+        const srcKind = (x.sources || [])[0] ? clean(x.sources[0]).split(":")[0] : "";
+        const betaCls = x.beta_flag === "跌多涨少" ? "tag-warn" : x.beta_flag === "涨多跌少" ? "tag-pos" : "";
+        const rr = x.risk_reward_ratio;
+        const rrCls = num(rr) ? (rr >= 2 ? "pos" : rr < 1 ? "warn" : "") : "";
+        let acct;
+        if (equity) {
+          const p = lotPlan({
+            price: x.price,
+            minLot: x.min_lot_shares,
+            step: x.lot_step_shares,
+            capPct: x.max_position_pct,
+            riskPct: num(x.downside_pct) ? x.downside_pct : null,
+            equity,
+          });
+          // Fits: loss if the full cap is bought and stopped. Does not fit: loss of a single lot.
+          if (p.maxShares > 0) {
+            const full = num(x.downside_pct) ? ((p.maxShares * x.price * x.downside_pct) / 100 / equity) * 100 : null;
+            acct = `${p.maxShares.toLocaleString("en-US")} 股<br/><small>满额止损 ${num(full) ? `${fx(full, 2)}%` : "—"}</small>`;
+          } else {
+            acct = `<span class="bad">0 股</span><br/><small class="${p.overBudget ? "bad" : ""}">1 手止损 ${num(p.lotLossPct) ? `${fx(p.lotLossPct, 2)}%` : "—"}</small>`;
+          }
+        } else {
+          acct = `<span class="muted">${x.min_lot_shares} / ${x.lot_step_shares}</span>`;
+        }
+        return `<tr data-code="${esc(x.code)}" class="light-${esc(x.overall_light)}">
+          <td class="stk"><b>${esc(x.name)}</b><span>${esc(x.code)}</span>${x.asset_type === "etf" ? ' <span class="tag">ETF</span>' : ""}</td>
+          <td class="src" title="${esc((x.sources || []).join("；"))}"><span class="muted">${esc(srcKind)}</span> ${esc(src)}</td>
+          <td class="num mono">${fmtYuan(x.min_lot_cost_yuan)}</td>
+          <td class="num mono">${fx(x.corr60, 2)} / <b>${fx(x.corr120, 2)}</b></td>
+          <td class="num mono">${fx(x.up_beta, 2)} / ${fx(x.down_beta, 2)}${x.beta_flag !== "弹性均衡" ? ` <span class="tag ${betaCls}">${esc(x.beta_flag)}</span>` : ""}</td>
+          <td><span class="sev sev-${esc(x.overall_light)}"></span>${esc(clean(x.structure_label))}</td>
+          <td class="num mono">${fx(x.stop_price, pxd)}${num(x.downside_pct) ? `<small> −${fx(x.downside_pct, 1)}%</small>` : ""}</td>
+          <td class="num mono">${num(x.target_1) ? fx(x.target_1, pxd) : '<span class="muted">无</span>'}</td>
+          <td class="num mono ${rrCls}">${fx(rr, 2)}</td>
+          <td class="num mono">${fx(x.max_position_pct, 1)}%</td>
+          <td class="num mono">${acct}</td>
+        </tr>`;
+      })
+      .join("");
+  }
+  const notes = [];
+  notes.push(esc(clean(d.disclaimer)));
+  notes.push("涨 β / 跌 β：目标股上涨日 / 下跌日，该候选跟随的幅度（1.00 = 同幅）。止损、阻力、R:R、上限由同一套筹码风控引擎对候选单独计算。");
+  if (equity) notes.push("上限内可买：按本机保存的总资金与该候选的仓位上限换算；止损亏损按止损距离计，不含滑点。");
+  (d.data_warnings || []).forEach((w) => notes.push(`<span class="warn">${esc(clean(w))}</span>`));
+  note.innerHTML = notes.join("<br/>");
 }
 
 function renderPatterns(risk) {
@@ -544,6 +760,7 @@ function renderEvents(data) {
 function switchTab(pane) {
   document.querySelectorAll("#detail-tabs .tab").forEach((t) => t.classList.toggle("active", t.dataset.pane === pane));
   document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("active", p.dataset.pane === pane));
+  if (pane === "subs") loadSubs();
 }
 
 /* ---------------- Charts ---------------- */
@@ -916,6 +1133,7 @@ function renderCharts() {
 
 function renderAnalysis(data) {
   state.analysis = data;
+  resetSubsIfStale();
   localStorage.setItem("cyq_last_ticker", data.code);
   document.title = `${data.name} ${data.code} · CYQ Terminal`;
   renderMarket(data.market_weather);
@@ -927,6 +1145,7 @@ function renderAnalysis(data) {
   $("ai-content").classList.add("hidden");
   $("ai-disclaimer").classList.add("hidden");
   $("ai-model-tag").textContent = data.llm_configured ? "未运行" : "未运行 · 需在设置中配置 API";
+  if (document.querySelector('#detail-tabs .tab.active[data-pane="subs"]')) loadSubs();
 }
 
 function renderWatchlist() {
@@ -1433,6 +1652,31 @@ document.addEventListener("DOMContentLoaded", () => {
   $("detail-tabs").addEventListener("click", (e) => {
     const t = e.target.closest(".tab");
     if (t) switchTab(t.dataset.pane);
+  });
+
+  const eqWan = Number(localStorage.getItem(EQUITY_KEY));
+  $("equity-input").value = eqWan > 0 ? String(eqWan) : "";
+  $("equity-input").addEventListener("input", (e) => {
+    const v = Number(e.target.value);
+    if (v > 0) localStorage.setItem(EQUITY_KEY, String(v));
+    else localStorage.removeItem(EQUITY_KEY);
+    renderLotBox();
+    renderSubs();
+  });
+  $("subs-sort").addEventListener("click", (e) => {
+    const b = e.target.closest(".seg-btn");
+    if (!b) return;
+    subs.sort = b.dataset.sort;
+    $("subs-sort").querySelectorAll(".seg-btn").forEach((x) => x.classList.toggle("active", x === b));
+    renderSubs();
+  });
+  $("subs-cheaper").addEventListener("change", (e) => {
+    subs.cheaper = e.target.checked;
+    renderSubs();
+  });
+  $("subs-tbody").addEventListener("click", (e) => {
+    const tr = e.target.closest("tr[data-code]");
+    if (tr) selectTicker(tr.dataset.code);
   });
 
   $("paper-btn").addEventListener("click", logPaperTrade);

@@ -427,3 +427,29 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
 .r-warn { padding: 8px 12px; margin-bottom: 10px; border: 1px solid rgba(217, 164, 65, 0.4); border-radius: var(--radius); color: var(--text-2); font-size: 12px; line-height: 1.6; }
 .r-empty td { color: var(--muted); text-align: center; padding: 22px 0; }
 @media (max-width: 1240px) { .r-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } .r-head { flex-wrap: wrap; } }
+
+/* Account size & lot math */
+.acct { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; }
+.acct-in { display: flex; align-items: center; gap: 6px; font-size: 11px; }
+.acct-in .input-num { width: 72px; height: 24px; }
+.lot-box { margin-top: 8px; display: grid; gap: 4px; }
+.lot-row { display: flex; justify-content: space-between; align-items: baseline; font-size: 11px; }
+.lot-row .mono { color: var(--text-2); }
+.lot-row small { color: var(--faint); margin-left: 6px; font-size: 10px; }
+.lot-row.bad .mono { color: var(--risk); }
+.link-btn { background: none; border: 0; padding: 0; color: var(--pos); font-size: 11px; cursor: pointer; }
+.link-btn:hover { text-decoration: underline; }
+
+/* Substitutes */
+.subs-meta { margin-left: auto; font-size: 11px; }
+.chk { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 11px; cursor: pointer; white-space: nowrap; }
+.subs-table td { white-space: nowrap; }
+.subs-table td.src { max-width: 180px; overflow: hidden; text-overflow: ellipsis; color: var(--text-2); font-size: 11px; }
+.subs-table td small { color: var(--faint); font-size: 10px; }
+.subs-table .sev { margin: 0 6px 1px 0; vertical-align: middle; }
+.subs-table .pos { color: var(--pos); }
+.subs-table .warn { color: var(--warn); }
+.subs-table .bad { color: var(--risk); }
+.subs-table td:last-child { line-height: 1.35; }
+#subs-note { margin-top: 10px; }
+#subs-note .warn { color: var(--warn); }

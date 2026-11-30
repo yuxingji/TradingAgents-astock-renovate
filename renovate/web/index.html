@@ -87,6 +87,7 @@
           <button class="tab" data-pane="migration">筹码迁移</button>
           <button class="tab" data-pane="gate">右侧条件</button>
           <button class="tab" data-pane="events">资金与事件</button>
+          <button class="tab" data-pane="subs">平替 <span id="subs-count" class="tab-count"></span></button>
           <button class="tab" data-pane="ai">AI 诊断</button>
           <button class="tab" data-pane="journal">模拟单 <span id="journal-count" class="tab-count">0</span></button>
         </nav>
@@ -119,6 +120,26 @@
 
         <div class="pane" data-pane="events">
           <div class="kv-grid kv-2" id="events-grid"></div>
+        </div>
+
+        <div class="pane" data-pane="subs">
+          <div class="r-head">
+            <div class="seg seg-tight" id="subs-sort">
+              <button class="seg-btn active" data-sort="corr120">相关性</button>
+              <button class="seg-btn" data-sort="lot">1 手成本</button>
+              <button class="seg-btn" data-sort="rr">盈亏比</button>
+            </div>
+            <label class="chk"><input type="checkbox" id="subs-cheaper" /> 只看 1 手更便宜</label>
+            <span id="subs-meta" class="muted mono subs-meta"></span>
+          </div>
+          <table class="table r-table subs-table">
+            <thead><tr>
+              <th>标的</th><th>来源</th><th class="num">1 手</th><th class="num">相关 60 / 120</th><th class="num">涨 β / 跌 β</th>
+              <th>结构</th><th class="num">止损</th><th class="num">阻力 1</th><th class="num">R:R</th><th class="num">上限</th><th class="num" id="subs-acct-th">上限内</th>
+            </tr></thead>
+            <tbody id="subs-tbody"><tr class="r-empty"><td colspan="11">打开此页时扫描同行业、概念与行业 ETF，约 10–20 秒。</td></tr></tbody>
+          </table>
+          <p id="subs-note" class="fineprint"></p>
         </div>
 
         <div class="pane" data-pane="ai">
@@ -193,6 +214,15 @@
             <span id="cap-value" class="cap-value mono">—</span>
             <div class="cap-why" id="cap-why"></div>
           </div>
+          <div class="acct">
+            <label class="acct-in" title="持仓市值 + 现金。只保存在本浏览器，不发送到服务器">
+              <span class="muted">总资金</span>
+              <input id="equity-input" class="input input-num mono" type="number" min="0" step="0.1" placeholder="—" />
+              <span class="muted">万</span>
+            </label>
+            <span class="fineprint">仅存本机</span>
+          </div>
+          <div id="lot-box" class="lot-box"></div>
         </div>
 
         <div class="section">
