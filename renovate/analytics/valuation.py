@@ -454,7 +454,23 @@ def _compute_anchor_band(
         else "PB-MRQ 可作辅助估值水位参考；轻资产或 ROE 剧烈变化的高成长股 PB 中枢可能随盈利能力抬升/回落而漂移。"
     )
     if bps_jump_note:
-        pb_note = f"{bps_jump_note} {pb_note}"
+        return ValuationAnchorBand(
+            metric="PB_MRQ",
+            current_multiple=round(current_multiple, 2),
+            current_percentile_pct=pct_rank,
+            p25_multiple=p25,
+            p50_multiple=p50,
+            p75_multiple=p75,
+            implied_price_p25=imp25,
+            implied_price_p50=imp50,
+            implied_price_p75=imp75,
+            sample_days=sample_days,
+            positive_days=pos_days,
+            date_range=date_range,
+            applicability="distorted_equity_change",
+            applicability_label="股本变动失真",
+            applicability_note=f"{bps_jump_note} {pb_note}",
+        )
     return ValuationAnchorBand(
         metric="PB_MRQ",
         current_multiple=round(current_multiple, 2),
@@ -597,9 +613,15 @@ def build_valuation_analysis(
     )
 
     # Select primary valuation anchor metric & clear applicability summary
-    if pe_anchor.applicability in ("not_applicable_loss", "distorted_cyclical", "insufficient_history") and pb_anchor.applicability == "normal":
+    both_unreliable = pe_anchor.applicability != "normal" and pb_anchor.applicability != "normal"
+    if pe_anchor.applicability in ("not_applicable_loss", "distorted_cyclical", "insufficient_history") and pb_anchor.applicability in ("normal", "distorted_equity_change"):
         primary_metric: Literal["PE_TTM", "PB_MRQ"] = "PB_MRQ"
-        if pe_anchor.applicability == "not_applicable_loss":
+        if both_unreliable:
+            app_summary = (
+                f"PE 与 PB 两个历史估值锚当前均不可靠（PE：{pe_anchor.applicability_label}；"
+                f"PB：{pb_anchor.applicability_label}），历史分位隐含价格仅作极端参照，切勿机械套用。"
+            )
+        elif pe_anchor.applicability == "not_applicable_loss":
             app_summary = "当前滚动亏损导致 PE 失效，已自动切换 PB-MRQ 历史区间为主估值锚。"
         elif pe_anchor.applicability == "distorted_cyclical":
             app_summary = f"行业（{industry_name or '强周期'}）存在明显周期倒挂特征，PE 历史分位易失真，已自动切换 PB-MRQ 为主估值锚。"
@@ -607,13 +629,21 @@ def build_valuation_analysis(
             app_summary = "历史有效正 PE 样本不足 120 个交易日，已切换 PB-MRQ 为主估值锚。"
     else:
         primary_metric = "PE_TTM"
-        if pe_anchor.applicability == "distorted_high_growth":
+        if both_unreliable:
+            app_summary = (
+                f"PE 与 PB 两个历史估值锚当前均不可靠（PE：{pe_anchor.applicability_label}；"
+                f"PB：{pb_anchor.applicability_label}），历史分位隐含价格仅作极端参照，切勿机械套用。"
+            )
+        elif pe_anchor.applicability == "distorted_high_growth":
             app_summary = (
                 "业绩高速爆发导致历史 PE 形成于低利润基数期（标记为“高速成长失真”），"
                 "历史 PE 区间仅作极端参照，切勿机械套用历史中位数定价。"
             )
         elif pe_anchor.applicability == "normal":
-            app_summary = "盈利记录连续且非强周期行业，以 3-5 年 PE-TTM 历史分位为主锚点、PB-MRQ 为辅助锚点。"
+            if pb_anchor.applicability == "distorted_equity_change":
+                app_summary = "以 3-5 年 PE-TTM 历史分位为主锚点；PB-MRQ 因净资产/股本突变标记为“股本变动失真”，仅作参考。"
+            else:
+                app_summary = "盈利记录连续且非强周期行业，以 3-5 年 PE-TTM 历史分位为主锚点、PB-MRQ 为辅助锚点。"
         else:
             app_summary = "当前 PE 与 PB 历史估值样本均受限，请结合财报基本面谨慎评估。"
 

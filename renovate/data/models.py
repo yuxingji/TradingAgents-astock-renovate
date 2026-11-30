@@ -396,7 +396,7 @@ class HeavyweightFlowItem(BaseModel):
     change_pct: float
     amount_yi: float
     turnover_pct: float
-    volume_ratio: float
+    volume_ratio: float | None = None
     float_mcap_yi: float
     main_net_inflow_1d_yi: float | None = None
     main_inflow_ratio_1d_pct: float | None = None
@@ -571,6 +571,7 @@ class ValuationAnchorBand(BaseModel):
         "normal",
         "distorted_high_growth",
         "distorted_cyclical",
+        "distorted_equity_change",
         "not_applicable_loss",
         "insufficient_history",
     ] = "normal"

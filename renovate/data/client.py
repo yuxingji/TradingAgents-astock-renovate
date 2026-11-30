@@ -235,7 +235,7 @@ class AShareDataClient:
                             # Sina amount is 元 -> /1e8 = 亿元; nmc is 万元 -> /1e4 = 亿元
                             "amount_yi": round(self._safe_float(item.get("amount")) / 1e8, 2),
                             "turnover_pct": round(self._safe_float(item.get("turnoverratio")), 2),
-                            "volume_ratio": 1.0,
+                            "volume_ratio": None,
                             "float_mcap_yi": round(self._safe_float(item.get("nmc")) / 10000.0, 1),
                             "main_net_inflow_1d_yi": None,
                             "main_inflow_ratio_1d_pct": None,
@@ -1196,7 +1196,9 @@ class AShareDataClient:
                             "change_pct": round(self._safe_float(item.get("f3")), 2),
                             "amount_yi": round(self._safe_float(item.get("f6")) / 1e8, 2),
                             "turnover_pct": round(self._safe_float(item.get("f8")), 2),
-                            "volume_ratio": round(self._safe_float(item.get("f10"), default=1.0), 2),
+                            "volume_ratio": round(self._safe_float(item.get("f10")), 2)
+                            if item.get("f10") not in (None, "-", "")
+                            else None,
                             "float_mcap_yi": round(self._safe_float(item.get("f21")) / 1e8, 1),
                             "main_net_inflow_1d_yi": round(self._safe_float(item.get("f62")) / 1e8, 2)
                             if item.get("f62") not in (None, "-")
@@ -1384,7 +1386,9 @@ class AShareDataClient:
                         "change_pct": round(self._safe_float(item.get("f3")), 2),
                         "amount_yi": round(self._safe_float(item.get("f6")) / 1e8, 2),
                         "turnover_pct": round(self._safe_float(item.get("f8")), 2),
-                        "volume_ratio": round(self._safe_float(item.get("f10"), default=1.0), 2),
+                        "volume_ratio": round(self._safe_float(item.get("f10")), 2)
+                        if item.get("f10") not in (None, "-", "")
+                        else None,
                         "float_mcap_yi": round(self._safe_float(item.get("f21")) / 1e8, 1),
                         "main_net_inflow_1d_yi": round(self._safe_float(item.get("f62")) / 1e8, 2)
                         if item.get("f62") not in (None, "-")

@@ -334,11 +334,13 @@ def rank_heavyweight_flows(
             univs.append("上证50")
 
         chg = float(r.get("change_pct") or 0.0)
-        vol_ratio = float(r.get("volume_ratio") or 1.0)
+        raw_vr = r.get("volume_ratio")
+        vol_ratio: float | None = float(raw_vr) if raw_vr is not None else None
         inflow_5d = r.get("main_net_inflow_5d_yi")
-        # Objective proxy for "温和放量震荡未大涨" (NOT a verified buy signal)
+        # Objective proxy for "温和放量震荡未大涨" (NOT a verified buy signal); requires real volume_ratio & inflow
         is_quiet = (
-            -3.5 <= chg <= 4.5
+            vol_ratio is not None
+            and -3.5 <= chg <= 4.5
             and 1.05 <= vol_ratio <= 2.8
             and inflow_5d is not None
             and float(inflow_5d) > 0.0
@@ -367,16 +369,63 @@ def rank_heavyweight_flows(
 
     total_scanned = len(items)
     if sort_by == "net_inflow_1d":
-        items.sort(key=lambda x: x.main_net_inflow_1d_yi if x.main_net_inflow_1d_yi is not None else -1e9, reverse=True)
+        if any(x.main_net_inflow_1d_yi is not None for x in items):
+            items.sort(
+                key=lambda x: (
+                    1 if x.main_net_inflow_1d_yi is not None else 0,
+                    x.main_net_inflow_1d_yi if x.main_net_inflow_1d_yi is not None else -1e9,
+                    x.amount_yi,
+                ),
+                reverse=True,
+            )
+        else:
+            items.sort(key=lambda x: x.amount_yi, reverse=True)
     elif sort_by == "inflow_ratio_5d":
-        items.sort(key=lambda x: x.main_inflow_ratio_5d_pct if x.main_inflow_ratio_5d_pct is not None else -1e9, reverse=True)
+        if any(x.main_inflow_ratio_5d_pct is not None for x in items):
+            items.sort(
+                key=lambda x: (
+                    1 if x.main_inflow_ratio_5d_pct is not None else 0,
+                    x.main_inflow_ratio_5d_pct if x.main_inflow_ratio_5d_pct is not None else -1e9,
+                    x.amount_yi,
+                ),
+                reverse=True,
+            )
+        else:
+            items.sort(key=lambda x: x.amount_yi, reverse=True)
     elif sort_by == "quiet_accumulation":
         quiet_only = [x for x in items if x.is_quiet_consolidation]
-        pool = quiet_only if quiet_only else items
-        pool.sort(key=lambda x: x.main_net_inflow_5d_yi if x.main_net_inflow_5d_yi is not None else -1e9, reverse=True)
-        items = pool
+        if quiet_only:
+            quiet_only.sort(
+                key=lambda x: (
+                    x.main_net_inflow_5d_yi if x.main_net_inflow_5d_yi is not None else -1e9,
+                    x.amount_yi,
+                ),
+                reverse=True,
+            )
+            items = quiet_only
+        elif any(x.main_net_inflow_5d_yi is not None for x in items):
+            items.sort(
+                key=lambda x: (
+                    1 if x.main_net_inflow_5d_yi is not None else 0,
+                    x.main_net_inflow_5d_yi if x.main_net_inflow_5d_yi is not None else -1e9,
+                    x.amount_yi,
+                ),
+                reverse=True,
+            )
+        else:
+            items.sort(key=lambda x: x.amount_yi, reverse=True)
     else:
-        items.sort(key=lambda x: x.main_net_inflow_5d_yi if x.main_net_inflow_5d_yi is not None else -1e9, reverse=True)
+        if any(x.main_net_inflow_5d_yi is not None for x in items):
+            items.sort(
+                key=lambda x: (
+                    1 if x.main_net_inflow_5d_yi is not None else 0,
+                    x.main_net_inflow_5d_yi if x.main_net_inflow_5d_yi is not None else -1e9,
+                    x.amount_yi,
+                ),
+                reverse=True,
+            )
+        else:
+            items.sort(key=lambda x: x.amount_yi, reverse=True)
 
     return total_scanned, items[:limit]
 
@@ -517,7 +566,7 @@ def build_fund_flow_radar(
     if used_sina_fallback:
         upstream_failed = True
         upstream_error = str(push2_err or "push2 clist 暂不可用")
-        warnings.append("行情源 push2 暂不可用（502），权重股列表已降级至新浪行情（主力净流入字段暂缺）")
+        warnings.append("行情源 push2 暂不可用（502），权重股列表已降级至新浪行情（主力净流入、量比字段暂缺，当前按成交额降序展示）")
     else:
         if not csi300_rows and universe in ("csi300", "all"):
             if push2_err:

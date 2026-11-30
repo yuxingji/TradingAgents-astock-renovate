@@ -275,14 +275,22 @@ def _collect_typed_payload_numbers(
             _collect_typed_payload_numbers(item, buckets, codes, key=key)
 
 
-def _matches_exact_rounded(val: float, decimals: int, refs: set[float]) -> bool:
+def _matches_exact_rounded(
+    val: float,
+    decimals: int,
+    refs: set[float],
+    allow_int_rounding: bool = False,
+) -> bool:
     """Exact rounded equality against `refs` at the emitted token's precision.
 
     - When LLM writes decimals (`d >= 1`, e.g. `24.2`, `532.19`): `round(ref, d) == val`
       (or magnitude match for signed changes like `-163.05%` cited as `下跌 163.05%`).
-    - When LLM writes an integer (`d == 0`, e.g. `52%`, `532元`): matches if `round(ref, 1) == val`
-      (i.e. within ±0.05 of the exact integer, such as `7.0` -> `7%`), OR for large numbers
-      (`abs(ref) >= 100`) if `round(ref, 0) == val` (e.g. `532.19` -> `532元`, `6268.72` -> `6269亿`).
+    - When LLM writes an integer (`d == 0`):
+      - For `price` / `multiple` / `amount` (`allow_int_rounding=True`), symmetric `round(ref, 0) == val`
+        passes cleanly (e.g. `24.2` -> `24 倍`, `532.19` -> `532 元`, `6268.72` -> `6269 亿`).
+      - For dense `pct` / `untyped` buckets (`allow_int_rounding=False`), requires `round(ref, 1) == val`
+        (within ±0.05 of the integer, or `round(ref, 0) == val` when `abs(ref) >= 100`) to keep random
+        integer false-pass rates well below 5%.
     """
     if not refs:
         return False
@@ -295,7 +303,9 @@ def _matches_exact_rounded(val: float, decimals: int, refs: set[float]) -> bool:
         else:
             if abs(round(ref, 1) - val) < 1e-9 or abs(round(ar, 1) - av) < 1e-9:
                 return True
-            if ar >= 100.0 and (abs(round(ref, 0) - val) < 1e-9 or abs(round(ar, 0) - av) < 1e-9):
+            if (allow_int_rounding or ar >= 100.0) and (
+                abs(round(ref, 0) - val) < 1e-9 or abs(round(ar, 0) - av) < 1e-9
+            ):
                 return True
     return False
 
@@ -361,27 +371,27 @@ def verify_llm_numbers_against_payload(text: str, payload: dict[str, Any]) -> tu
         prefix = text[max(0, start - 16) : start]
 
         if unit_str in ("%", "pct", "个百分点"):
-            grounded = _matches_exact_rounded(val, decimals, buckets["pct"])
+            grounded = _matches_exact_rounded(val, decimals, buckets["pct"], allow_int_rounding=False)
         elif unit_str in ("倍", "x", "X"):
-            grounded = _matches_exact_rounded(val, decimals, buckets["multiple"])
+            grounded = _matches_exact_rounded(val, decimals, buckets["multiple"], allow_int_rounding=True)
         elif unit_str in ("亿", "亿元"):
-            grounded = _matches_exact_rounded(val, decimals, buckets["amount_yi"])
+            grounded = _matches_exact_rounded(val, decimals, buckets["amount_yi"], allow_int_rounding=True)
         elif unit_str in ("万", "万元"):
-            grounded = _matches_exact_rounded(val, decimals, buckets["amount_wan"])
+            grounded = _matches_exact_rounded(val, decimals, buckets["amount_wan"], allow_int_rounding=True)
         elif unit_str == "元":
-            grounded = _matches_exact_rounded(val, decimals, buckets["price"])
+            grounded = _matches_exact_rounded(val, decimals, buckets["price"], allow_int_rounding=True)
         else:
             # Untyped number: check immediate semantic context first
             if _PRICE_CONTEXT_RE.search(prefix):
-                grounded = _matches_exact_rounded(val, decimals, buckets["price"])
+                grounded = _matches_exact_rounded(val, decimals, buckets["price"], allow_int_rounding=True)
             elif _MULTIPLE_CONTEXT_RE.search(prefix):
-                grounded = _matches_exact_rounded(val, decimals, buckets["multiple"])
+                grounded = _matches_exact_rounded(val, decimals, buckets["multiple"], allow_int_rounding=True)
             elif _PCT_CONTEXT_RE.search(prefix):
-                grounded = _matches_exact_rounded(val, decimals, buckets["pct"])
+                grounded = _matches_exact_rounded(val, decimals, buckets["pct"], allow_int_rounding=False)
             elif decimals == 0 and (0 <= val < 10 or 1990 <= val <= 2035):
                 grounded = True
             else:
-                grounded = _matches_exact_rounded(val, decimals, all_structured)
+                grounded = _matches_exact_rounded(val, decimals, all_structured, allow_int_rounding=False)
 
         if not grounded:
             pieces.append(text[last_idx:end])

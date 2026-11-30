@@ -464,22 +464,55 @@ def test_radar_reports_upstream_failed_on_push2_502_and_sina_fallback(tmp_path: 
             if board_fs == "b:BK0500":
                 return [
                     {
+                        "code": "600519",
+                        "name": "贵州茅台",
+                        "price": 1465.5,
+                        "change_pct": 0.5,
+                        "amount_yi": 50.0,
+                        "turnover_pct": 0.3,
+                        "volume_ratio": None,
+                        "float_mcap_yi": 18000.0,
+                        "main_net_inflow_1d_yi": None,
+                        "main_net_inflow_5d_yi": None,
+                        "source": "sina_fallback",
+                    },
+                    {
                         "code": "300308",
                         "name": "中际旭创",
                         "price": 532.19,
                         "change_pct": 3.11,
                         "amount_yi": 349.94,
                         "turnover_pct": 6.14,
-                        "volume_ratio": 1.0,
+                        "volume_ratio": None,
                         "float_mcap_yi": 5907.0,
                         "main_net_inflow_1d_yi": None,
                         "main_net_inflow_5d_yi": None,
                         "source": "sina_fallback",
-                    }
+                    },
+                    {
+                        "code": "601318",
+                        "name": "中国平安",
+                        "price": 55.0,
+                        "change_pct": 1.2,
+                        "amount_yi": 120.0,
+                        "turnover_pct": 1.1,
+                        "volume_ratio": None,
+                        "float_mcap_yi": 6000.0,
+                        "main_net_inflow_1d_yi": None,
+                        "main_net_inflow_5d_yi": None,
+                        "source": "sina_fallback",
+                    },
                 ]
             return []
 
-    resp = build_fund_flow_radar(_RadarFallbackStub(), universe="csi300", include_late_volume=False)  # type: ignore[arg-type]
-    assert resp.upstream_failed is True
-    assert resp.heavyweight_total_scanned == 1
-    assert any("新浪行情" in w and "502" in w for w in resp.data_warnings)
+    for sort_mode in ("net_inflow_5d", "net_inflow_1d", "inflow_ratio_5d", "quiet_accumulation"):
+        resp = build_fund_flow_radar(_RadarFallbackStub(), universe="csi300", sort_by=sort_mode, include_late_volume=False)  # type: ignore[arg-type]
+        assert resp.upstream_failed is True
+        assert resp.heavyweight_total_scanned == 3
+        # Strictly sorted by amount_yi descending when fund-flow fields are unavailable
+        assert [it.code for it in resp.heavyweight_flows] == ["300308", "601318", "600519"]
+        # No invented volume_ratio (must be None) and is_quiet_consolidation must be False
+        assert all(it.volume_ratio is None for it in resp.heavyweight_flows)
+        assert all(it.main_net_inflow_5d_yi is None and it.main_net_inflow_1d_yi is None for it in resp.heavyweight_flows)
+        assert all(it.is_quiet_consolidation is False for it in resp.heavyweight_flows)
+        assert any("新浪行情" in w and "量比" in w and "按成交额降序" in w for w in resp.data_warnings)

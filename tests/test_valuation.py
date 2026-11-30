@@ -655,9 +655,9 @@ def test_fact_checker_typed_buckets_block_cross_unit_and_random_1000_false_pass_
         _, bad = verify_llm_numbers_against_payload(bad_phrase, full_payload)
         assert len(bad) == 1, f"Expected fabricated phrase `{bad_phrase}` to be flagged, got {bad}"
 
-    # 2. Untyped small integer < 10 and year pass cleanly; grounded typed numbers pass cleanly
+    # 2. Untyped small integer < 10 and year pass cleanly; grounded typed numbers (incl. symmetric "PE 24 倍") pass cleanly
     _, ok_bad = verify_llm_numbers_against_payload(
-        "共 3 项风险，2026 年一致预期 EPS 29.15 元（对应 PE 18.26 倍），A股流通市值 5907 亿，ROE 44.26%，止损 461.66 元。",
+        "共 3 项风险，当前 PE 24 倍，2026 年一致预期 EPS 29.15 元（对应 PE 18.26 倍），A股流通市值 5907 亿，ROE 44.26%，止损 461.66 元。",
         full_payload,
     )
     assert ok_bad == []
@@ -729,6 +729,11 @@ def test_bps_jump_note_cyclical_keywords_market_cap_scope_and_roe_ttm(tmp_path: 
     val_rows[-1]["total_mcap_yi"] = 6268.72
     val_rows[-1]["float_mcap_a_yi"] = 5906.97
     res = build_valuation_analysis(_ValStubClient("300308", "中际旭创", fin_jump, val_rows, None, 532.19), "300308")  # type: ignore[arg-type]
+    assert res.pe_anchor.applicability == "distorted_high_growth"
+    assert res.pb_anchor.applicability == "distorted_equity_change"
+    assert res.pb_anchor.applicability_label == "股本变动失真"
+    assert res.primary_anchor_metric == "PE_TTM"
+    assert "两个历史估值锚当前均不可靠" in res.anchor_applicability_summary
     assert "BPS" in res.pb_anchor.applicability_note and "80.11" in res.pb_anchor.applicability_note
     assert "35.74" in res.pb_anchor.applicability_note
     assert res.total_market_cap_yi == 6268.72
