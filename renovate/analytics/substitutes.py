@@ -611,7 +611,9 @@ def build_substitutes(
         data_warnings=warnings,
     )
 
-    if cache_obj is not None:
+    # Only cache when we actually scanned candidates and not all of them failed
+    # (never poison the cache until next morning during a temporary upstream 502 outage)
+    if cache_obj is not None and len(to_scan) > 0 and failed_count < len(to_scan):
         ttl = _compute_cache_ttl(hist)
         cache_obj.set(cache_key, full_resp.model_dump(), ttl_seconds=ttl)
 

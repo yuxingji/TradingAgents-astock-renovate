@@ -357,3 +357,44 @@ def test_batch55_review_fixes_zero_intraday_7th_concept_failures_replay_and_cach
     assert r2.status_code == 200
     assert fetch_calls["count"] == calls_after_first
     assert r2.json()["items"][0]["code"] == "515880"  # cheapest lot first!
+
+
+def test_substitutes_does_not_cache_empty_scan_during_upstream_outage(tmp_path: Path):
+    rng = np.random.default_rng(11)
+    df_t = _make_series_df(rng.normal(0.0, 0.02, size=150), start_price=100.0, avg_amt_yi=20.0)
+    cache = SqliteTTLCache(tmp_path / "outage_cache.sqlite3")
+
+    class _OutageStubClient:
+        def __init__(self):
+            self.cache = cache
+
+        def resolve_ticker(self, user_input: str):
+            return "300308", "中际旭创"
+
+        def fetch_quote(self, code: str, as_of_date: str | None = None):
+            return QuoteSnapshot(code=code, name=code, price=100.0)
+
+        def fetch_market_breadth_snapshot(self):
+            return {"advancing": 2500, "declining": 2200, "flat": 100, "total_amount_yi": 11000.0, "index_amounts_yi": {}}
+
+        def fetch_daily_kline(self, code: str, as_of_date: str | None = None, years: int = 2, **kwargs):
+            return df_t.copy(), False
+
+        def fetch_stock_boards(self, code: str):
+            return ([{"code": "BK0448", "name": "通信设备"}], [])
+
+        def fetch_board_members_lite(self, board_code: str, limit: int = 100):
+            return []  # simulates upstream 502 outage!
+
+        def fetch_liquid_sector_etfs(self, max_pages: int = 4):
+            return []
+
+    cfg = AppConfig(cache_db_path=tmp_path / "c.sqlite3", journal_db_path=tmp_path / "j.sqlite3")
+    app = create_app(config=cfg, data_client=_OutageStubClient(), journal=PaperTradeJournal(cfg.journal_db_path))  # type: ignore[arg-type]
+    tc = TestClient(app)
+
+    r = tc.get("/api/substitutes?ticker=300308")
+    assert r.status_code == 200
+    assert r.json()["candidates_scanned"] == 0
+    # Must NOT have poisoned the cache key!
+    assert cache.get("substitutes_v2:300308:latest") is None
