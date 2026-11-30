@@ -1431,6 +1431,315 @@ class AShareDataClient:
             self.cache.set(cache_key, rows, ttl_seconds=3600 * 6)
         return rows
 
+    # ------------------------------------------------------------------
+    # Batch 6: PIT Financial Statements, Historical Valuation & Consensus EPS
+    # ------------------------------------------------------------------
+
+    def _query_datacenter(
+        self,
+        report_name: str,
+        code: str,
+        columns: str = "ALL",
+        sort_columns: str | None = None,
+        sort_types: str = "-1",
+        page_number: int = 1,
+        page_size: int = 20,
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        params: dict[str, str] = {
+            "reportName": report_name,
+            "columns": columns,
+            "filter": f'(SECURITY_CODE="{code}")',
+            "pageNumber": str(page_number),
+            "pageSize": str(page_size),
+            "source": "WEB",
+            "client": "WEB",
+        }
+        if sort_columns:
+            params["sortColumns"] = sort_columns
+            params["sortTypes"] = sort_types
+        resp = self._em_get(_EM_DATACENTER_URL, params=params, timeout=timeout)
+        return resp.json()
+
+    def fetch_financial_statements(
+        self,
+        code: str,
+        as_of_date: str | None = None,
+        max_periods: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Fetch PIT-aligned financial periods strictly filtered by NOTICE_DATE <= as_of_date.
+
+        Joins Eastmoney `RPT_F10_FINANCE_MAINFINADATA` (income/margins/ROE/EPS/BPS),
+        `RPT_DMSK_FN_BALANCE` (debt ratio, current ratio), and `RPT_DMSK_FN_CASHFLOW`
+        (operating cashflow). Never aligns by REPORT_DATE; rows without NOTICE_DATE are skipped.
+        """
+        cutoff = parse_as_of_date(as_of_date)
+        cache_key = f"fin_raw_v1:{code}"
+        raw_bundle = self.cache.get(cache_key)
+        if raw_bundle is None:
+            main_rows: list[dict[str, Any]] = []
+            bal_rows: list[dict[str, Any]] = []
+            cf_rows: list[dict[str, Any]] = []
+            try:
+                j1 = self._query_datacenter(
+                    "RPT_F10_FINANCE_MAINFINADATA",
+                    code,
+                    columns=(
+                        "REPORT_DATE,NOTICE_DATE,REPORT_DATE_NAME,TOTALOPERATEREVE,TOTALOPERATEREVETZ,"
+                        "PARENTNETPROFIT,PARENTNETPROFITTZ,KCFJCXSYJLR,KCFJCXSYJLRTZ,"
+                        "XSMLL,XSJLL,ROEJQ,EPSJB,BPS"
+                    ),
+                    sort_columns="REPORT_DATE",
+                    page_size=24,
+                )
+                main_rows = (j1.get("result") or {}).get("data") or []
+            except Exception as exc:
+                logger.warning("Main financial fetch failed for %s: %s", code, exc)
+
+            try:
+                j2 = self._query_datacenter(
+                    "RPT_DMSK_FN_BALANCE",
+                    code,
+                    columns="REPORT_DATE,NOTICE_DATE,DEBT_ASSET_RATIO,CURRENT_RATIO,TOTAL_ASSETS,TOTAL_EQUITY",
+                    sort_columns="REPORT_DATE",
+                    page_size=24,
+                )
+                bal_rows = (j2.get("result") or {}).get("data") or []
+            except Exception as exc:
+                logger.warning("Balance sheet fetch failed for %s: %s", code, exc)
+
+            try:
+                j3 = self._query_datacenter(
+                    "RPT_DMSK_FN_CASHFLOW",
+                    code,
+                    columns="REPORT_DATE,NOTICE_DATE,NETCASH_OPERATE",
+                    sort_columns="REPORT_DATE",
+                    page_size=24,
+                )
+                cf_rows = (j3.get("result") or {}).get("data") or []
+            except Exception as exc:
+                logger.warning("Cashflow fetch failed for %s: %s", code, exc)
+
+            raw_bundle = {"main": main_rows, "balance": bal_rows, "cashflow": cf_rows}
+            if main_rows:
+                self.cache.set(cache_key, raw_bundle, ttl_seconds=3600 * 12)
+
+        def _norm_date(val: Any) -> str:
+            s = str(val or "").strip()
+            return s[:10] if len(s) >= 10 else ""
+
+        bal_map: dict[str, dict[str, Any]] = {}
+        for row in raw_bundle.get("balance") or []:
+            nd = _norm_date(row.get("NOTICE_DATE"))
+            rd = _norm_date(row.get("REPORT_DATE"))
+            if not nd or not rd or nd > cutoff:
+                continue
+            if rd not in bal_map:
+                bal_map[rd] = row
+
+        cf_map: dict[str, dict[str, Any]] = {}
+        for row in raw_bundle.get("cashflow") or []:
+            nd = _norm_date(row.get("NOTICE_DATE"))
+            rd = _norm_date(row.get("REPORT_DATE"))
+            if not nd or not rd or nd > cutoff:
+                continue
+            if rd not in cf_map:
+                cf_map[rd] = row
+
+        out: list[dict[str, Any]] = []
+        seen_rd: set[str] = set()
+        for row in raw_bundle.get("main") or []:
+            nd = _norm_date(row.get("NOTICE_DATE"))
+            rd = _norm_date(row.get("REPORT_DATE"))
+            if not nd or not rd or nd > cutoff or rd in seen_rd:
+                continue
+            seen_rd.add(rd)
+            bal = bal_map.get(rd) or {}
+            cf = cf_map.get(rd) or {}
+
+            rev = self._safe_opt_float(row.get("TOTALOPERATEREVE"))
+            np_val = self._safe_opt_float(row.get("PARENTNETPROFIT"))
+            ded_val = self._safe_opt_float(row.get("KCFJCXSYJLR"))
+            ocf_val = self._safe_opt_float(cf.get("NETCASH_OPERATE"))
+
+            rev_yi = round(rev / 1e8, 2) if rev is not None else None
+            np_yi = round(np_val / 1e8, 2) if np_val is not None else None
+            ded_yi = round(ded_val / 1e8, 2) if ded_val is not None else None
+            ocf_yi = round(ocf_val / 1e8, 2) if ocf_val is not None else None
+            ocf_ratio: float | None = None
+            if ocf_val is not None and np_val is not None and np_val > 0:
+                ocf_ratio = round(ocf_val / np_val, 2)
+
+            out.append(
+                {
+                    "report_date": rd,
+                    "notice_date": nd,
+                    "report_name": str(row.get("REPORT_DATE_NAME") or rd).strip(),
+                    "revenue_yi": rev_yi,
+                    "revenue_yoy_pct": self._round_opt(row.get("TOTALOPERATEREVETZ"), 2),
+                    "net_profit_yi": np_yi,
+                    "net_profit_yoy_pct": self._round_opt(row.get("PARENTNETPROFITTZ"), 2),
+                    "deduct_profit_yi": ded_yi,
+                    "deduct_profit_yoy_pct": self._round_opt(row.get("KCFJCXSYJLRTZ"), 2),
+                    "gross_margin_pct": self._round_opt(row.get("XSMLL"), 2),
+                    "net_margin_pct": self._round_opt(row.get("XSJLL"), 2),
+                    "roe_pct": self._round_opt(row.get("ROEJQ"), 2),
+                    "ocf_yi": ocf_yi,
+                    "ocf_to_net_profit": ocf_ratio,
+                    "debt_ratio_pct": self._round_opt(bal.get("DEBT_ASSET_RATIO"), 2),
+                    "current_ratio": self._round_opt(bal.get("CURRENT_RATIO"), 2),
+                    "eps": self._round_opt(row.get("EPSJB"), 3),
+                    "bps": self._round_opt(row.get("BPS"), 3),
+                }
+            )
+            if len(out) >= max_periods:
+                break
+
+        out.sort(key=lambda x: x["report_date"], reverse=True)
+        return out
+
+    def fetch_valuation_history(
+        self,
+        code: str,
+        as_of_date: str | None = None,
+        years: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Fetch official daily historical PE_TTM / PB_MRQ / PS_TTM from Eastmoney RPT_VALUEANALYSIS_DET.
+
+        Strictly PIT-filtered to `TRADE_DATE <= as_of_date` within the trailing `years` window.
+        Returns rows sorted chronologically ascending (`date` asc).
+        """
+        cutoff = parse_as_of_date(as_of_date)
+        cutoff_dt = datetime.strptime(cutoff, "%Y-%m-%d").date()
+        start_str = (cutoff_dt - timedelta(days=int(years * 366))).strftime("%Y-%m-%d")
+
+        cache_key = f"val_hist_v1:{code}"
+        all_rows: list[dict[str, Any]] | None = self.cache.get(cache_key)
+        if all_rows is None:
+            all_rows = []
+            seen_dates: set[str] = set()
+            for page in range(1, 6):  # up to 2,500 trading days (~10 years)
+                try:
+                    j = self._query_datacenter(
+                        "RPT_VALUEANALYSIS_DET",
+                        code,
+                        columns="TRADE_DATE,CLOSE_PRICE,PE_TTM,PB_MRQ,PS_TTM,PCF_OCF_TTM,TOTAL_MARKET_CAP,BOARD_NAME",
+                        sort_columns="TRADE_DATE",
+                        page_number=page,
+                        page_size=500,
+                    )
+                    res = j.get("result") or {}
+                    data = res.get("data") or []
+                    if not data:
+                        break
+                    for item in data:
+                        dt = str(item.get("TRADE_DATE") or "")[:10]
+                        if len(dt) != 10 or dt in seen_dates:
+                            continue
+                        seen_dates.add(dt)
+                        mcap = self._safe_opt_float(item.get("TOTAL_MARKET_CAP"))
+                        all_rows.append(
+                            {
+                                "date": dt,
+                                "close": self._round_opt(item.get("CLOSE_PRICE"), 2),
+                                "pe_ttm": self._round_opt(item.get("PE_TTM"), 3),
+                                "pb_mrq": self._round_opt(item.get("PB_MRQ"), 3),
+                                "ps_ttm": self._round_opt(item.get("PS_TTM"), 3),
+                                "pcf_ocf_ttm": self._round_opt(item.get("PCF_OCF_TTM"), 3),
+                                "total_mcap_yi": round(mcap / 1e8, 2) if mcap is not None else None,
+                                "board_name": str(item.get("BOARD_NAME") or "").strip(),
+                            }
+                        )
+                    total_pages = int(res.get("pages") or 1)
+                    if page >= total_pages or len(data) < 500:
+                        break
+                    # Stop once we have covered at least 6 years back from today (or earlier than start_str)
+                    oldest_dt = all_rows[-1]["date"]
+                    six_yr_ago = (market_today() - timedelta(days=366 * 6)).strftime("%Y-%m-%d")
+                    if oldest_dt <= min(start_str, six_yr_ago):
+                        break
+                except Exception as exc:
+                    logger.warning("Valuation history page %d failed for %s: %s", page, code, exc)
+                    break
+            if all_rows:
+                all_rows.sort(key=lambda x: x["date"])
+                self.cache.set(cache_key, all_rows, ttl_seconds=3600 * 12)
+
+        filtered = [r for r in all_rows if start_str <= r["date"] <= cutoff]
+        filtered.sort(key=lambda x: x["date"])
+        return filtered
+
+    def fetch_consensus_eps(
+        self,
+        code: str,
+        as_of_date: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Fetch current institutional consensus EPS snapshot from Eastmoney RPT_WEB_RESPREDICT.
+
+        Strict PIT guard: returns None on historical dates because RPT_WEB_RESPREDICT has no
+        historical snapshot timestamp and would otherwise leak future analyst estimates.
+        """
+        cutoff = parse_as_of_date(as_of_date)
+        if is_historical_date(cutoff):
+            return None
+
+        cache_key = f"consensus_eps_v1:{code}"
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return cached if cached else None
+
+        try:
+            j = self._query_datacenter(
+                "RPT_WEB_RESPREDICT",
+                code,
+                columns=(
+                    "SECURITY_CODE,SECURITY_NAME_ABBR,RATING_ORG_NUM,RATING_BUY_NUM,RATING_ADD_NUM,"
+                    "RATING_NEUTRAL_NUM,YEAR1,YEAR_MARK1,EPS1,YEAR2,YEAR_MARK2,EPS2,"
+                    "YEAR3,YEAR_MARK3,EPS3,YEAR4,YEAR_MARK4,EPS4,INDUSTRY_BOARD"
+                ),
+                page_size=2,
+            )
+            data = (j.get("result") or {}).get("data") or []
+            if not data:
+                self.cache.set(cache_key, {}, ttl_seconds=3600 * 6)
+                return None
+            row = data[0]
+            items: list[dict[str, Any]] = []
+            for idx in (1, 2, 3, 4):
+                yr = row.get(f"YEAR{idx}")
+                mark = str(row.get(f"YEAR_MARK{idx}") or "").strip().upper()
+                eps_val = self._safe_opt_float(row.get(f"EPS{idx}"))
+                if yr is not None and mark in ("A", "E") and eps_val is not None:
+                    items.append({"year": int(yr), "year_mark": mark, "eps": round(eps_val, 3)})
+            out = {
+                "org_count": int(self._safe_float(row.get("RATING_ORG_NUM"), 0.0)),
+                "buy_count": int(self._safe_float(row.get("RATING_BUY_NUM"), 0.0)),
+                "add_count": int(self._safe_float(row.get("RATING_ADD_NUM"), 0.0)),
+                "neutral_count": int(self._safe_float(row.get("RATING_NEUTRAL_NUM"), 0.0)),
+                "industry_board": str(row.get("INDUSTRY_BOARD") or "").strip(),
+                "items": items,
+            }
+            self.cache.set(cache_key, out, ttl_seconds=3600 * 6)
+            return out
+        except Exception as exc:
+            logger.warning("Consensus EPS fetch failed for %s: %s", code, exc)
+            return None
+
+    @staticmethod
+    def _safe_opt_float(val: Any) -> float | None:
+        if val is None or val == "" or val == "-":
+            return None
+        try:
+            f = float(val)
+            return None if (pd.isna(f) or not pd.notna(f)) else f
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _round_opt(cls, val: Any, ndigits: int = 2) -> float | None:
+        f = cls._safe_opt_float(val)
+        return round(f, ndigits) if f is not None else None
+
     @staticmethod
     def _safe_float(val: Any, default: float = 0.0) -> float:
         if val is None or val == "" or val == "-":

@@ -275,6 +275,7 @@ class DiagnoseRequest(BaseModel):
     holding_status: Literal["watching", "holding"] = "watching"
     user_cost: float | None = None
     position_pct: float | None = None
+    include_valuation: bool = True
     llm_base_url: str | None = None
     llm_model: str | None = None
     llm_api_key: str | None = None
@@ -287,8 +288,10 @@ class DiagnoseResponse(BaseModel):
     model: str
     red_team_risks: list[str]
     chip_interpretation: str
+    valuation_interpretation: str = ""
     invalidation_rule: str
     action_plan: str
+    unverified_numbers: list[str] = Field(default_factory=list)
     raw_markdown: str
     disclaimer: str
 
@@ -505,5 +508,112 @@ class SubstitutesResponse(BaseModel):
     disclaimer: str = (
         "仅基于近60日与120日后复权收益率相关系数(均≥0.65)及流动性(20日日均成交≥1亿)筛选同行业/概念/ETF标的；"
         "历史走势相关不代表未来同步，跟风标的可能弱于龙头或正顶在阻力位下方，不构成投资建议。"
+    )
+    data_warnings: list[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Batch 6: PIT Financial Fundamentals, Historical PE/PB Anchors & Consensus EPS
+# ---------------------------------------------------------------------------
+
+
+class FinancialPeriodItem(BaseModel):
+    report_date: str
+    notice_date: str
+    report_name: str
+    revenue_yi: float | None = None
+    revenue_yoy_pct: float | None = None
+    net_profit_yi: float | None = None
+    net_profit_yoy_pct: float | None = None
+    deduct_profit_yi: float | None = None
+    deduct_profit_yoy_pct: float | None = None
+    gross_margin_pct: float | None = None
+    net_margin_pct: float | None = None
+    roe_pct: float | None = None
+    ocf_yi: float | None = None
+    ocf_to_net_profit: float | None = None
+    debt_ratio_pct: float | None = None
+    current_ratio: float | None = None
+    eps: float | None = None
+    bps: float | None = None
+
+
+class FinancialRedFlag(BaseModel):
+    code: str
+    severity: Literal["red", "yellow"]
+    title: str
+    detail: str
+    metric_value: str | None = None
+
+
+class ValuationAnchorBand(BaseModel):
+    metric: Literal["PE_TTM", "PB_MRQ"]
+    current_multiple: float | None = None
+    current_percentile_pct: float | None = None
+    p25_multiple: float | None = None
+    p50_multiple: float | None = None
+    p75_multiple: float | None = None
+    implied_price_p25: float | None = None
+    implied_price_p50: float | None = None
+    implied_price_p75: float | None = None
+    sample_days: int = 0
+    positive_days: int = 0
+    date_range: str = ""
+    applicability: Literal[
+        "normal",
+        "distorted_high_growth",
+        "distorted_cyclical",
+        "not_applicable_loss",
+        "insufficient_history",
+    ] = "normal"
+    applicability_label: str = "常规适用"
+    applicability_note: str = ""
+
+
+class ConsensusForecastItem(BaseModel):
+    year: int
+    year_mark: Literal["A", "E"]
+    eps: float
+    implied_pe: float | None = None
+
+
+class ConsensusForecastSummary(BaseModel):
+    available: bool = False
+    org_count: int = 0
+    buy_count: int = 0
+    add_count: int = 0
+    neutral_count: int = 0
+    items: list[ConsensusForecastItem] = Field(default_factory=list)
+    note: str = (
+        "机构一致预期 EPS 独立展示，不参与历史估值锚计算；卖方盈利预测普遍存在滞后与乐观偏差，仅供参考。"
+    )
+
+
+class ValuationAnalysisResponse(BaseModel):
+    code: str
+    name: str
+    as_of_date: str
+    is_historical: bool = False
+    current_price: float
+    total_market_cap_yi: float | None = None
+    industry_name: str = ""
+    is_cyclical_industry: bool = False
+    latest_report_name: str | None = None
+    latest_notice_date: str | None = None
+    pit_alignment_note: str = (
+        "所有财报数据严格按公告披露日(NOTICE_DATE)截至分析日过滤，避免按报告期提前泄漏未来财报。"
+    )
+    primary_anchor_metric: Literal["PE_TTM", "PB_MRQ"] = "PE_TTM"
+    anchor_applicability_summary: str = ""
+    pe_anchor: ValuationAnchorBand
+    pb_anchor: ValuationAnchorBand
+    ps_ttm: float | None = None
+    pcf_ocf_ttm: float | None = None
+    financial_periods: list[FinancialPeriodItem] = Field(default_factory=list)
+    financial_red_flags: list[FinancialRedFlag] = Field(default_factory=list)
+    consensus: ConsensusForecastSummary = Field(default_factory=ConsensusForecastSummary)
+    disclaimer: str = (
+        "历史估值分位与隐含价格区间仅是基于过去3-5年市场定价的参考锚点，未经统计回测证实具有择时或预测收益能力，"
+        "不构成目标价承诺或投资建议。"
     )
     data_warnings: list[str] = Field(default_factory=list)

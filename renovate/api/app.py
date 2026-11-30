@@ -16,6 +16,7 @@ from renovate.analytics.cyq import compute_multi_timeframe_cyq
 from renovate.analytics.market_weather import build_market_weather
 from renovate.analytics.radar import build_fund_flow_radar, build_speculative_radar
 from renovate.analytics.substitutes import build_substitutes
+from renovate.analytics.valuation import build_valuation_analysis
 from renovate.analytics.warning_engine import evaluate_risk_dashboard
 from renovate.config import AppConfig
 from renovate.data.client import AShareDataClient, is_historical_date, parse_as_of_date
@@ -30,6 +31,7 @@ from renovate.data.models import (
     SearchResult,
     SpeculativeRadarResponse,
     SubstitutesResponse,
+    ValuationAnalysisResponse,
 )
 from renovate.storage.journal import PaperTradeJournal
 
@@ -291,6 +293,25 @@ def create_app(
             logger.exception("Substitutes search failed for %s", ticker)
             raise HTTPException(status_code=502, detail=f"同板块平替检索失败：{exc}") from exc
 
+    @app.get("/api/valuation", response_model=ValuationAnalysisResponse)
+    def valuation(
+        ticker: str = Query(..., min_length=1, max_length=32),
+        as_of_date: str | None = None,
+        history_years: int = Query(default=5, ge=3, le=5),
+    ) -> ValuationAnalysisResponse:
+        try:
+            return build_valuation_analysis(
+                client=client,
+                ticker=ticker,
+                as_of_date=as_of_date,
+                history_years=history_years,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Valuation analysis failed for %s", ticker)
+            raise HTTPException(status_code=502, detail=f"财报与估值锚计算失败：{exc}") from exc
+
     @app.get("/api/analyze", response_model=AnalysisResponse)
     def analyze(
         ticker: str = Query(..., min_length=1, max_length=32),
@@ -323,12 +344,23 @@ def create_app(
                 user_cost=req.user_cost,
                 position_pct=req.position_pct,
             )
+            val_data: ValuationAnalysisResponse | None = None
+            if req.include_valuation:
+                try:
+                    val_data = build_valuation_analysis(
+                        client=client,
+                        ticker=req.ticker,
+                        as_of_date=req.as_of_date,
+                    )
+                except Exception as val_exc:
+                    logger.info("Optional valuation context skipped for %s: %s", req.ticker, val_exc)
             return run_anti_sycophancy_diagnosis(
                 analysis=analysis,
                 config=cfg,
                 override_base_url=req.llm_base_url,
                 override_model=req.llm_model,
                 override_api_key=req.llm_api_key,
+                valuation=val_data,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
