@@ -453,3 +453,41 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
 .subs-table td:last-child { line-height: 1.35; }
 #subs-note { margin-top: 10px; }
 #subs-note .warn { color: var(--warn); }
+
+/* Valuation & fundamentals */
+.r-empty-msg { color: var(--muted); text-align: center; padding: 26px 0; font-size: 12px; }
+.val-top { margin-bottom: 12px; }
+.val-summary { color: var(--text); font-size: 12px; line-height: 1.6; }
+.val-meta { font-size: 11px; margin-top: 4px; }
+.val-grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 16px; }
+.val-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-content: start; }
+.val-card { border: 1px solid var(--line); border-radius: 3px; padding: 10px 12px; display: grid; gap: 6px; align-content: start; }
+.val-card.primary { border-color: rgba(91, 141, 239, 0.45); }
+.val-card.distorted .val-band td.num:last-child { color: var(--muted); text-decoration: line-through; text-decoration-color: rgba(217, 164, 65, 0.6); }
+.val-card-head { display: flex; align-items: center; gap: 6px; }
+.val-metric { font-weight: 500; color: var(--text); font-size: 12px; margin-right: auto; }
+.val-now { font-size: 20px; color: var(--text); }
+.val-now small { font-size: 11px; color: var(--muted); margin-left: 8px; }
+.val-band { width: 100%; font-size: 11px; border-collapse: collapse; }
+.val-band th { color: var(--faint); font-weight: 400; text-align: left; padding: 2px 0; }
+.val-band td { padding: 3px 0; border-top: 1px solid var(--line); }
+.val-band .num { text-align: right; }
+.faint { color: var(--faint); }
+.val-h { font-size: 11px; color: var(--text-2); margin: 14px 0 6px; }
+.val-h .muted { margin-left: 6px; }
+.val-side .val-h:first-child { margin-top: 0; }
+.val-ladder td { padding-top: 4px; padding-bottom: 4px; font-size: 12px; }
+.val-ladder .vl-now td { color: var(--text); font-weight: 500; border-top: 1px solid var(--text-2); border-bottom: 1px solid var(--text-2); }
+.val-ladder .vl-chip td:first-child { color: var(--warn); }
+.val-ladder tr.off td { color: var(--faint); }
+.val-cons-head { font-size: 11px; margin-bottom: 4px; }
+.val-cons td { font-size: 12px; }
+.val-flags { display: grid; gap: 8px; }
+.val-flag { display: flex; gap: 8px; align-items: flex-start; font-size: 12px; }
+.val-fin td { font-size: 12px; white-space: nowrap; }
+.val-fin td small { color: var(--faint); font-size: 10px; margin-left: 6px; }
+.val-fin td small.down { color: var(--down, #2fa36b); }
+.val-fin td.warn { color: var(--warn); }
+.fineprint.warn { color: var(--warn); }
+.unverified { color: var(--warn); border: 1px solid rgba(217, 164, 65, 0.4); border-radius: 2px; padding: 0 3px; margin-left: 2px; font-size: 10px; }
+@media (max-width: 1240px) { .val-grid { grid-template-columns: 1fr; } }

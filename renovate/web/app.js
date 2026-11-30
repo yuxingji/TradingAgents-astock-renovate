@@ -460,6 +460,170 @@ function renderLotBox() {
   if (equity && p.maxShares === 0 && ps.max_position_pct > 0) loadSubs();
 }
 
+/* ---------------- Valuation & fundamentals ---------------- */
+
+const val = { key: null, data: null, loading: false, ctrl: null, error: null };
+
+async function loadValuation() {
+  const key = subsKey();
+  if (!key) return;
+  if (val.key === key && (val.data || val.loading || val.error)) return;
+  if (val.ctrl) val.ctrl.abort();
+  const ctrl = new AbortController();
+  Object.assign(val, { key, data: null, loading: true, ctrl, error: null });
+  renderValuation();
+  const [code, asOf] = key.split("|");
+  const params = new URLSearchParams({ ticker: code });
+  if (asOf) params.set("as_of_date", asOf);
+  try {
+    const resp = await fetch(`/api/valuation?${params}`, { signal: ctrl.signal });
+    const body = await resp.json();
+    if (val.key !== key) return;
+    if (!resp.ok) throw new Error(body.detail || "估值数据获取失败");
+    val.data = body;
+  } catch (err) {
+    if (err.name === "AbortError" || val.key !== key) return;
+    val.error = err.message;
+  } finally {
+    if (val.key === key) {
+      val.loading = false;
+      val.ctrl = null;
+      renderValuation();
+    }
+  }
+}
+
+function resetValIfStale() {
+  if (val.key && val.key !== subsKey()) {
+    if (val.ctrl) val.ctrl.abort();
+    Object.assign(val, { key: null, data: null, loading: false, ctrl: null, error: null });
+    renderValuation();
+  }
+}
+
+const VAL_METRIC = { PE_TTM: "PE-TTM", PB_MRQ: "PB-MRQ" };
+
+function anchorCard(a, primary) {
+  if (!a) return "";
+  const ok = a.applicability === "normal";
+  const tagCls = ok ? "tag-pos" : a.applicability === "insufficient_history" ? "" : "tag-warn";
+  const pctl = num(a.current_percentile_pct) ? `${fx(a.current_percentile_pct, 1)}%` : "—";
+  const row = (label, m, p) =>
+    `<tr><td class="muted">${label}</td><td class="num mono">${num(m) ? `${fx(m, 2)}x` : "—"}</td><td class="num mono">${num(p) ? fx(p) : "—"}</td></tr>`;
+  return `<div class="val-card ${primary ? "primary" : ""} ${ok ? "" : "distorted"}">
+    <div class="val-card-head">
+      <span class="val-metric">${VAL_METRIC[a.metric] || esc(a.metric)}</span>
+      ${primary ? '<span class="tag">主锚</span>' : ""}
+      <span class="tag ${tagCls}">${esc(clean(a.applicability_label))}</span>
+    </div>
+    <div class="val-now mono">${num(a.current_multiple) ? `${fx(a.current_multiple, 2)}x` : "—"}<small>历史分位 ${pctl}</small></div>
+    <table class="val-band">
+      <thead><tr><th></th><th class="num">倍数</th><th class="num">隐含价</th></tr></thead>
+      <tbody>${row("P75", a.p75_multiple, a.implied_price_p75)}${row("P50", a.p50_multiple, a.implied_price_p50)}${row("P25", a.p25_multiple, a.implied_price_p25)}</tbody>
+    </table>
+    <div class="fineprint">${esc(clean(a.applicability_note))}</div>
+    <div class="fineprint faint">${esc(a.date_range)} · ${a.positive_days}/${a.sample_days} 日有效</div>
+  </div>`;
+}
+
+// One price ladder: chip levels from /api/analyze next to valuation anchors.
+function valLadder(d) {
+  const price = d.current_price;
+  const lv = state.analysis && state.analysis.code === d.code ? computeLevels(state.analysis) : null;
+  const rows = [];
+  if (lv) {
+    lv.targets.forEach((t, i) => rows.push({ p: t.price, label: `阻力 ${i + 1}`, kind: "chip" }));
+    if (num(lv.stop)) rows.push({ p: lv.stop, label: "止损", kind: "chip" });
+  }
+  for (const a of [d.pe_anchor, d.pb_anchor]) {
+    if (!a) continue;
+    const off = a.applicability !== "normal";
+    [["P75", a.implied_price_p75], ["P50", a.implied_price_p50], ["P25", a.implied_price_p25]].forEach(([k, p]) => {
+      if (num(p)) rows.push({ p, label: `${VAL_METRIC[a.metric]} ${k}`, kind: "val", off, why: a.applicability_label });
+    });
+  }
+  rows.push({ p: price, label: "现价", kind: "now" });
+  rows.sort((a, b) => b.p - a.p);
+  return `<table class="table val-ladder"><tbody>${rows
+    .map((r) => {
+      const dist = r.kind === "now" ? "" : sgn(((r.p - price) / price) * 100);
+      return `<tr class="vl-${r.kind} ${r.off ? "off" : ""}">
+        <td>${esc(r.label)}${r.off ? ` <span class="muted">· ${esc(clean(r.why))}</span>` : ""}</td>
+        <td class="num mono">${fx(r.p)}</td><td class="num mono muted">${dist}</td></tr>`;
+    })
+    .join("")}</tbody></table>`;
+}
+
+function renderValuation() {
+  const box = $("val-body");
+  const msg = (m) => (box.innerHTML = `<div class="r-empty-msg">${m}</div>`);
+  if (val.loading) return msg("拉取财报与估值历史…");
+  if (val.error) return msg(esc(val.error));
+  const d = val.data;
+  if (!d) return msg("打开此页时拉取财报与 3–5 年估值历史。");
+
+  const yi = (v) => (num(v) ? fx(v, Math.abs(v) >= 100 ? 0 : 1) : "—");
+  const yoy = (v) => (num(v) ? `<small class="${v < 0 ? "down" : ""}">${sgn(v, 0)}</small>` : "");
+  const pct = (v) => (num(v) ? `${fx(v, 1)}%` : "—");
+  const fin = (d.financial_periods || [])
+    .map(
+      (p) => `<tr>
+      <td>${esc(p.report_name)}<small>${esc(p.notice_date)} 公告</small></td>
+      <td class="num mono">${yi(p.revenue_yi)} ${yoy(p.revenue_yoy_pct)}</td>
+      <td class="num mono">${yi(p.net_profit_yi)} ${yoy(p.net_profit_yoy_pct)}</td>
+      <td class="num mono">${yi(p.deduct_profit_yi)} ${yoy(p.deduct_profit_yoy_pct)}</td>
+      <td class="num mono">${pct(p.gross_margin_pct)}</td>
+      <td class="num mono">${pct(p.net_margin_pct)}</td>
+      <td class="num mono">${pct(p.roe_pct)}</td>
+      <td class="num mono ${num(p.ocf_to_net_profit) && p.ocf_to_net_profit < 0.5 ? "warn" : ""}">${num(p.ocf_to_net_profit) ? `${fx(p.ocf_to_net_profit, 2)}x` : "—"}</td>
+      <td class="num mono">${pct(p.debt_ratio_pct)}</td>
+    </tr>`
+    )
+    .join("");
+
+  const flags = (d.financial_red_flags || [])
+    .map(
+      (f) => `<div class="val-flag"><span class="sev sev-${esc(f.severity)}"></span><div><b>${esc(clean(f.title))}</b> <span class="mono muted">${esc(clean(f.metric_value))}</span><div class="fineprint">${esc(clean(f.detail))}</div></div></div>`
+    )
+    .join("");
+
+  const c = d.consensus || {};
+  const cons = c.available
+    ? `<div class="val-cons-head muted">${c.org_count} 家机构 · 买入 ${c.buy_count} · 增持 ${c.add_count} · 中性 ${c.neutral_count}</div>
+       <table class="table val-cons"><thead><tr><th>年度</th><th class="num">EPS</th><th class="num">现价对应 PE</th></tr></thead><tbody>${(c.items || [])
+         .map(
+           (it) =>
+             `<tr><td class="mono">${it.year}${it.year_mark === "A" ? " 实际" : " 预期"}</td><td class="num mono">${fx(it.eps, 2)}</td><td class="num mono">${num(it.implied_pe) ? `${fx(it.implied_pe, 1)}x` : "—"}</td></tr>`
+         )
+         .join("")}</tbody></table>`
+    : "";
+
+  const pePrimary = d.primary_anchor_metric === "PE_TTM";
+  const extra = [num(d.ps_ttm) ? `PS-TTM ${fx(d.ps_ttm, 2)}x` : "", num(d.pcf_ocf_ttm) ? `PCF ${fx(d.pcf_ocf_ttm, 1)}x` : ""].filter(Boolean).join(" · ");
+  box.innerHTML = `
+    <div class="val-top">
+      <div class="val-summary">${esc(clean(d.anchor_applicability_summary))}</div>
+      <div class="muted mono val-meta">${esc(d.industry_name || "")}${d.is_cyclical_industry ? " · 周期" : ""}${extra ? ` · ${extra}` : ""} · 最新财报 ${esc(d.latest_report_name || "—")}（${esc(d.latest_notice_date || "—")} 公告）</div>
+    </div>
+    <div class="val-grid">
+      <div class="val-cards">${anchorCard(pePrimary ? d.pe_anchor : d.pb_anchor, true)}${anchorCard(pePrimary ? d.pb_anchor : d.pe_anchor, false)}</div>
+      <div class="val-side">
+        <div class="val-h">价位对照 <span class="muted">筹码 × 估值</span></div>
+        ${valLadder(d)}
+        ${c.available || c.note ? `<div class="val-h">机构一致预期 <span class="muted">不参与估值锚</span></div>${cons}<div class="fineprint">${esc(clean(c.note || ""))}</div>` : ""}
+      </div>
+    </div>
+    ${flags ? `<div class="val-h">财报红旗</div><div class="val-flags">${flags}</div>` : ""}
+    <div class="val-h">财报 <span class="muted">亿元 · 同比 · 报告期累计口径</span></div>
+    <table class="table val-fin">
+      <thead><tr><th>报告期</th><th class="num">营收</th><th class="num">归母净利</th><th class="num">扣非净利</th><th class="num">毛利率</th><th class="num">净利率</th><th class="num">ROE</th><th class="num">现金流/净利</th><th class="num">负债率</th></tr></thead>
+      <tbody>${fin || '<tr class="r-empty"><td colspan="9">截至该日没有已公告的财报。</td></tr>'}</tbody>
+    </table>
+    <p class="fineprint">${esc(clean(d.pit_alignment_note))}</p>
+    <p class="fineprint">${esc(clean(d.disclaimer))}</p>
+    ${(d.data_warnings || []).map((w) => `<p class="fineprint warn">${esc(clean(w))}</p>`).join("")}`;
+}
+
 /* ---------------- Substitutes ---------------- */
 
 const subs = { key: null, data: null, loading: false, ctrl: null, sort: "corr120", cheaper: false };
@@ -761,6 +925,7 @@ function switchTab(pane) {
   document.querySelectorAll("#detail-tabs .tab").forEach((t) => t.classList.toggle("active", t.dataset.pane === pane));
   document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("active", p.dataset.pane === pane));
   if (pane === "subs") loadSubs();
+  if (pane === "val") loadValuation();
 }
 
 /* ---------------- Charts ---------------- */
@@ -1134,6 +1299,7 @@ function renderCharts() {
 function renderAnalysis(data) {
   state.analysis = data;
   resetSubsIfStale();
+  resetValIfStale();
   localStorage.setItem("cyq_last_ticker", data.code);
   document.title = `${data.name} ${data.code} · CYQ Terminal`;
   renderMarket(data.market_weather);
@@ -1146,6 +1312,11 @@ function renderAnalysis(data) {
   $("ai-disclaimer").classList.add("hidden");
   $("ai-model-tag").textContent = data.llm_configured ? "未运行" : "未运行 · 需在设置中配置 API";
   if (document.querySelector('#detail-tabs .tab.active[data-pane="subs"]')) loadSubs();
+  if (document.querySelector('#detail-tabs .tab.active[data-pane="val"]')) {
+    loadValuation();
+  } else if (val.data) {
+    renderValuation(); // keep the chip ladder in sync if analysis was refreshed
+  }
 }
 
 function renderWatchlist() {
@@ -1243,10 +1414,14 @@ async function runAiDiagnosis() {
     const body = await resp.json();
     if (!resp.ok) throw new Error(body.detail || "AI 诊断失败");
     $("ai-model-tag").textContent = body.model;
-    $("ai-risks").innerHTML = body.red_team_risks.map((r) => `<li>${esc(clean(r))}</li>`).join("");
-    $("ai-chip").textContent = clean(body.chip_interpretation);
-    $("ai-invalidation").textContent = clean(body.invalidation_rule);
-    $("ai-action").textContent = clean(body.action_plan);
+    // Backend tags numbers it could not find in the fact pack with [未核验].
+    const marked = (s) => esc(clean(s)).replace(/\[未核验\]/g, '<span class="unverified" title="事实包中找不到这个数字">未核验</span>');
+    $("ai-risks").innerHTML = body.red_team_risks.map((r) => `<li>${marked(r)}</li>`).join("");
+    $("ai-chip").innerHTML = marked(body.chip_interpretation);
+    $("ai-val").innerHTML = marked(body.valuation_interpretation || "");
+    $("ai-val-block").classList.toggle("hidden", !body.valuation_interpretation);
+    $("ai-invalidation").innerHTML = marked(body.invalidation_rule);
+    $("ai-action").innerHTML = marked(body.action_plan).replace(/\n/g, "<br/>");
     $("ai-disclaimer").textContent = body.disclaimer;
     $("ai-content").classList.remove("hidden");
     $("ai-disclaimer").classList.remove("hidden");

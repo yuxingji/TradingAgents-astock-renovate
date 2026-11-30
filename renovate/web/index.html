@@ -87,6 +87,7 @@
           <button class="tab" data-pane="migration">筹码迁移</button>
           <button class="tab" data-pane="gate">右侧条件</button>
           <button class="tab" data-pane="events">资金与事件</button>
+          <button class="tab" data-pane="val">估值与财报</button>
           <button class="tab" data-pane="subs">平替 <span id="subs-count" class="tab-count"></span></button>
           <button class="tab" data-pane="ai">AI 诊断</button>
           <button class="tab" data-pane="journal">模拟单 <span id="journal-count" class="tab-count">0</span></button>
@@ -122,6 +123,10 @@
           <div class="kv-grid kv-2" id="events-grid"></div>
         </div>
 
+        <div class="pane" data-pane="val">
+          <div id="val-body" class="val"><div class="r-empty-msg">打开此页时拉取财报与 3–5 年估值历史。</div></div>
+        </div>
+
         <div class="pane" data-pane="subs">
           <div class="r-head">
             <div class="seg seg-tight" id="subs-sort">
@@ -151,6 +156,7 @@
           <div id="ai-content" class="ai-grid hidden">
             <div class="ai-block"><h4>风险</h4><ol id="ai-risks"></ol></div>
             <div class="ai-block"><h4>筹码解读</h4><p id="ai-chip"></p></div>
+            <div class="ai-block" id="ai-val-block"><h4>估值解读</h4><p id="ai-val"></p></div>
             <div class="ai-block"><h4>证伪条件</h4><p id="ai-invalidation"></p></div>
             <div class="ai-block"><h4>行动</h4><p id="ai-action"></p></div>
           </div>
