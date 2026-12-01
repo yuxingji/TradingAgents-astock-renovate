@@ -14,6 +14,7 @@ from renovate import __version__
 from renovate.ai.diagnosis import run_anti_sycophancy_diagnosis
 from renovate.analytics.cyq import compute_multi_timeframe_cyq
 from renovate.analytics.market_weather import build_market_weather
+from renovate.analytics.portfolio_risk import build_portfolio_risk
 from renovate.analytics.radar import build_fund_flow_radar, build_speculative_radar
 from renovate.analytics.substitutes import build_substitutes
 from renovate.analytics.valuation import build_valuation_analysis
@@ -28,6 +29,7 @@ from renovate.data.models import (
     MarketWeather,
     PaperTradeCreate,
     PaperTradeEntry,
+    PortfolioRiskResponse,
     SearchResult,
     SpeculativeRadarResponse,
     SubstitutesResponse,
@@ -311,6 +313,23 @@ def create_app(
         except Exception as exc:
             logger.exception("Valuation analysis failed for %s", ticker)
             raise HTTPException(status_code=502, detail=f"财报与估值锚计算失败：{exc}") from exc
+
+    @app.get("/api/portfolio-risk", response_model=PortfolioRiskResponse)
+    def portfolio_risk(
+        codes: str = Query(..., min_length=1, max_length=256),
+        as_of_date: str | None = None,
+    ) -> PortfolioRiskResponse:
+        try:
+            return build_portfolio_risk(
+                client=client,
+                raw_codes=codes,
+                as_of_date=as_of_date,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Portfolio risk check failed for %s", codes)
+            raise HTTPException(status_code=502, detail=f"组合风险体检计算失败：{exc}") from exc
 
     @app.get("/api/analyze", response_model=AnalysisResponse)
     def analyze(

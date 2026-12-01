@@ -630,3 +630,63 @@ class ValuationAnalysisResponse(BaseModel):
         "不构成目标价承诺或投资建议。"
     )
     data_warnings: list[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Batch 7: Portfolio Risk Check (Codes-Only, Zero Holdings/Capital on Server)
+# ---------------------------------------------------------------------------
+
+
+class PortfolioRiskItem(BaseModel):
+    code: str
+    name: str
+    asset_type: Literal["stock", "etf"] = "stock"
+    board_name: str = ""
+    board_limit_pct: int = 10
+    min_lot_shares: int = 100
+    lot_step_shares: int = 100
+    price: float | None = None
+    industry_name: str = ""
+    stop_price: float | None = None
+    downside_pct: float | None = None
+    effective_risk_dist_pct: float | None = None
+    empirical_worst_slippage_pct: float | None = None
+    gap_limit_down_loss_pct: float | None = None
+    overall_light: Literal["red", "yellow", "green"] | None = None
+    structure_label: str = ""
+    atr14_pct: float | None = None
+    data_ok: bool = True
+    error_reason: str | None = None
+
+
+class PortfolioCorrMatrix(BaseModel):
+    codes: list[str] = Field(default_factory=list)
+    corr120: list[list[float | None]] = Field(default_factory=list)
+    corr60: list[list[float | None]] = Field(default_factory=list)
+    overlap_days: list[list[int]] = Field(default_factory=list)
+    pair_notes: dict[str, str] = Field(default_factory=dict)
+
+
+class PortfolioCorrCluster(BaseModel):
+    members: list[str] = Field(default_factory=list)
+    member_names: list[str] = Field(default_factory=list)
+    avg_corr: float
+    min_corr: float | None = None
+    max_corr: float | None = None
+
+
+class PortfolioRiskResponse(BaseModel):
+    as_of_date: str
+    is_historical: bool = False
+    codes: list[str] = Field(default_factory=list)
+    items: list[PortfolioRiskItem] = Field(default_factory=list)
+    corr_matrix: PortfolioCorrMatrix = Field(default_factory=PortfolioCorrMatrix)
+    clusters: list[PortfolioCorrCluster] = Field(default_factory=list)
+    corr_threshold: float = 0.70
+    upstream_failed: bool = False
+    upstream_error: str | None = None
+    warnings: list[str] = Field(default_factory=list)
+    disclaimer: str = (
+        "仅基于后复权日收益率相关性（默认阈值 0.70）与各标的独立止损距离/板块滑点输出客观数学测算；"
+        "服务端不接收、不存储持仓股数、成本或账户资金，历史相关性不代表未来同步，不构成投资建议。"
+    )
