@@ -65,6 +65,7 @@
             <button class="seg-btn" data-tf="mid">1年</button>
             <button class="seg-btn" data-tf="short">90日新筹</button>
           </div>
+          <div class="seg"><button class="seg-btn" id="boll-btn" title="布林带 (20, 2)：只看波动收口 / 开口，不作止损位">BOLL</button></div>
           <div class="hud mono" id="hud">
             <span><i>日期</i><b id="hud-date">—</b></span>
             <span><i>收</i><b id="hud-close">—</b></span>
@@ -167,7 +168,7 @@
         <div class="pane" data-pane="journal">
           <div class="journal-summary mono" id="journal-summary"></div>
           <table class="table">
-            <thead><tr><th>日期</th><th>标的</th><th class="num">入场</th><th class="num">+5日</th><th class="num">+15日</th><th class="num">至今</th><th class="num">盈亏(元)</th><th></th></tr></thead>
+            <thead><tr><th>日期</th><th>标的</th><th class="num">入场</th><th class="num">金额</th><th class="num">止损 / R:R</th><th>纪律</th><th class="num">+5日</th><th class="num">+15日</th><th class="num">至今</th><th class="num">R</th><th class="num">盈亏(元)</th><th></th></tr></thead>
             <tbody id="journal-tbody"></tbody>
           </table>
         </div>
@@ -250,6 +251,7 @@
         </div>
 
         <div class="side-actions">
+          <input id="paper-amt" class="input input-num mono" type="number" min="0" step="0.1" placeholder="金额 万" title="留空：填了总资金按仓位上限换算，否则 10 万" />
           <button id="paper-btn" class="btn btn-ghost">记录模拟单</button>
           <button id="ai-btn" class="btn btn-ghost">AI 诊断</button>
         </div>

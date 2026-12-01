@@ -13,6 +13,7 @@
 const state = {
   analysis: null,
   activeTf: localStorage.getItem("cyq_tf") || "long",
+  boll: localStorage.getItem("cyq_boll") === "1",
   klineChart: null,
   cyqChart: null,
   searchTimer: null,
@@ -945,6 +946,36 @@ const tooltipBase = {
   extraCssText: "box-shadow:none;border-radius:3px;",
 };
 
+// Bollinger(20, 2) on closes: a volatility picture only, never a stop level.
+function bollinger(kline, n = 20, k = 2) {
+  const up = [];
+  const dn = [];
+  for (let i = 0; i < kline.length; i++) {
+    if (i < n - 1) {
+      up.push(null);
+      dn.push(null);
+      continue;
+    }
+    let sum = 0;
+    for (let j = i - n + 1; j <= i; j++) sum += kline[j].close;
+    const mean = sum / n;
+    let v = 0;
+    for (let j = i - n + 1; j <= i; j++) v += (kline[j].close - mean) ** 2;
+    const sd = Math.sqrt(v / n);
+    up.push(Number((mean + k * sd).toFixed(3)));
+    dn.push(Number((mean - k * sd).toFixed(3)));
+  }
+  return [up, dn];
+}
+
+function bollSeries(kline) {
+  if (!state.boll) return [];
+  const [up, dn] = bollinger(kline);
+  const line = { color: C.faint, width: 1, type: [3, 3] };
+  const s = (data) => ({ name: "BOLL", type: "line", data, showSymbol: false, silent: true, itemStyle: { color: C.faint }, lineStyle: line });
+  return [s(up), s(dn)];
+}
+
 function renderCharts() {
   const data = state.analysis;
   if (!data || typeof echarts === "undefined") return;
@@ -1076,7 +1107,7 @@ function renderCharts() {
         itemHeight: 2,
         icon: "rect",
         textStyle: { color: C.muted, fontSize: 10 },
-        data: [ma20Name, ma60Name],
+        data: state.boll ? [ma20Name, ma60Name, "BOLL"] : [ma20Name, ma60Name],
       },
       axisPointer: { link: [{ xAxisIndex: "all" }] },
       grid: [
@@ -1153,6 +1184,7 @@ function renderCharts() {
         },
         { name: ma20Name, type: "line", data: kline.map((d) => d.ma20), showSymbol: false, itemStyle: { color: C.ma20 }, lineStyle: { color: C.ma20, width: 1 } },
         { name: ma60Name, type: "line", data: kline.map((d) => d.ma60), showSymbol: false, itemStyle: { color: C.ma60 }, lineStyle: { color: C.ma60, width: 1 } },
+        ...bollSeries(kline),
         {
           name: "成交量",
           type: "bar",
@@ -1449,43 +1481,137 @@ async function loadJournal() {
   } catch (_) {}
 }
 
+// Plan at entry is kept per journal id in localStorage so discipline can be judged later.
+const planKey = (id) => `cyq_plan_${id}`;
+const getPlan = (id) => {
+  try {
+    return JSON.parse(localStorage.getItem(planKey(id)) || "null");
+  } catch (_) {
+    return null;
+  }
+};
+
+// Objective rule checks against the system's own numbers at entry.
+function journalDiscipline(r) {
+  const plan = getPlan(r.id);
+  const v = [];
+  if (r.overall_light === "red") v.push("红灯入场");
+  if (plan) {
+    if (plan.acute) v.push("急跌日入场");
+    if (plan.equity > 0 && num(plan.capPct)) {
+      const w = (r.amount_yuan / plan.equity) * 100;
+      if (w > plan.capPct + 0.05) v.push(`超仓位上限 ${w.toFixed(1)}%>${fx(plan.capPct, 1)}%`);
+    }
+    if (num(plan.rr) && plan.rr < 1) v.push(`盈亏比 ${fx(plan.rr)}`);
+  }
+  const group = v.length ? "bad" : plan ? "ok" : "unknown";
+  const R = plan && num(plan.stopDistPct) && plan.stopDistPct > 0 && num(r.return_pct) ? r.return_pct / plan.stopDistPct : null;
+  const stopHit = !!(plan && num(plan.stop) && num(r.latest_price) && r.latest_price <= plan.stop);
+  return { plan, v, group, R, stopHit };
+}
+
+const JOURNAL_GROUPS = [
+  ["ok", "守纪律", "入场时非红灯、非急跌日、未超仓位上限、盈亏比 ≥ 1"],
+  ["bad", "违规", "红灯 / 急跌日 / 超上限 / 盈亏比 < 1 任一成立"],
+  ["unknown", "无计划记录", "本功能上线前记录的单子，入场时没有保存止损与上限"],
+];
+
+const signedYuan = (v) => `${v >= 0 ? "+" : ""}${Math.round(v).toLocaleString("en-US")}`;
+const fmtR = (v) => (num(v) ? `${v >= 0 ? "+" : ""}${v.toFixed(2)}R` : "—");
+
+function journalStats(list) {
+  // A trade has a result only once a later close exists.
+  const settled = list.filter((x) => num(x.r.return_pct) && x.r.latest_date && x.r.latest_date > x.r.entry_date);
+  const n = settled.length;
+  if (!n) return null;
+  const wins = settled.filter((x) => x.r.return_pct > 0).length;
+  const Rs = settled.filter((x) => num(x.d.R)).map((x) => x.d.R);
+  return {
+    n,
+    win: (wins / n) * 100,
+    avg: settled.reduce((a, x) => a + x.r.return_pct, 0) / n,
+    avgR: Rs.length ? Rs.reduce((a, b) => a + b, 0) / Rs.length : null,
+    pnl: settled.reduce((a, x) => a + (x.r.pnl_yuan || 0), 0),
+    worst: Math.min(...settled.map((x) => x.r.return_pct)),
+  };
+}
+
 function renderJournal(rows) {
   $("journal-count").textContent = rows.length;
-  const settled = rows.filter((r) => num(r.return_pct));
-  if (settled.length) {
-    const wins = settled.filter((r) => r.return_pct > 0).length;
-    const avg = settled.reduce((a, r) => a + r.return_pct, 0) / settled.length;
-    const pnl = settled.reduce((a, r) => a + (r.pnl_yuan || 0), 0);
-    $("journal-summary").innerHTML = `
-      <span>笔数 <b>${rows.length}</b></span>
-      <span>胜率 <b>${((wins / settled.length) * 100).toFixed(0)}%</b></span>
-      <span>平均 <b class="${dirCls(avg)}">${sgn(avg)}</b></span>
-      <span>合计 <b class="${dirCls(pnl)}">${pnl >= 0 ? "+" : ""}${Math.round(pnl).toLocaleString()}</b></span>`;
-  } else {
-    $("journal-summary").innerHTML = "";
-  }
+  const enriched = rows.map((r) => ({ r, d: journalDiscipline(r) }));
 
+  const statRows = JOURNAL_GROUPS.map(([key, label, tip]) => {
+    const s = journalStats(enriched.filter((x) => x.d.group === key));
+    if (!s) return "";
+    return `<tr title="${esc(tip)}"><td>${label}</td><td class="num">${s.n}</td><td class="num">${s.win.toFixed(0)}%</td>
+      <td class="num ${dirCls(s.avg)}">${sgn(s.avg)}</td><td class="num">${fmtR(s.avgR)}</td>
+      <td class="num ${dirCls(s.worst)}">${sgn(s.worst)}</td><td class="num ${dirCls(s.pnl)}">${signedYuan(s.pnl)}</td></tr>`;
+  }).join("");
+  const all = journalStats(enriched);
+  const vCount = {};
+  enriched.forEach((x) =>
+    x.d.v.forEach((t) => {
+      const k = t.split(" ")[0];
+      vCount[k] = (vCount[k] || 0) + 1;
+    })
+  );
+  const foot = [];
+  if (Object.keys(vCount).length) foot.push(`违规分布：${Object.entries(vCount).map(([k, n]) => `${esc(k)} ${n}`).join(" · ")}。`);
+  foot.push("R = 至今收益 / 入场时止损距离（含滑点），−1R 即一笔完整止损。“已破止损”按最新收盘价判断，不含盘中最低价。");
+  if (all && all.n < 20) foot.push(`已结算 ${all.n} 笔，少于 20 笔时组间差异主要是运气。`);
+  $("journal-summary").innerHTML = all
+    ? `<table class="jr-stats"><thead><tr><th></th><th class="num">笔数</th><th class="num">胜率</th><th class="num">平均收益</th><th class="num">平均 R</th><th class="num">最差</th><th class="num">合计盈亏</th></tr></thead>
+        <tbody>${statRows}</tbody></table><div class="fineprint">${foot.join(" ")}</div>`
+    : "";
+
+  const dash = '<span class="muted">—</span>';
   $("journal-tbody").innerHTML = rows.length
-    ? rows
-        .map(
-          (r) => `<tr>
+    ? enriched
+        .map(({ r, d }) => {
+          const p = d.plan;
+          const planTxt = p ? `${num(p.stop) ? fx(p.stop) : "—"}<small>${num(p.rr) ? ` R:R ${fx(p.rr)}` : ""}</small>` : dash;
+          const tags = d.v.length
+            ? d.v.map((t) => `<span class="tag tag-warn">${esc(t)}</span>`).join("")
+            : d.group === "ok"
+              ? '<span class="tag tag-pos">守纪律</span>'
+              : '<span class="muted">无计划</span>';
+          return `<tr>
           <td class="mono td-dim">${esc(r.entry_date)}</td>
           <td>${esc(r.name)} <span class="mono muted">${esc(r.code)}</span></td>
           <td class="num">${fx(r.entry_price)}</td>
-          <td class="num ${dirCls(r.return_5d_pct)}">${num(r.return_5d_pct) ? sgn(r.return_5d_pct) : '<span class="muted">—</span>'}</td>
-          <td class="num ${dirCls(r.return_15d_pct)}">${num(r.return_15d_pct) ? sgn(r.return_15d_pct) : '<span class="muted">—</span>'}</td>
+          <td class="num">${num(r.amount_yuan) ? `${(r.amount_yuan / 1e4).toFixed(1)}万` : "—"}</td>
+          <td class="num mono">${planTxt}</td>
+          <td><div class="tags">${tags}${d.stopHit ? '<span class="tag tag-risk">已破止损</span>' : ""}</div></td>
+          <td class="num ${dirCls(r.return_5d_pct)}">${num(r.return_5d_pct) ? sgn(r.return_5d_pct) : dash}</td>
+          <td class="num ${dirCls(r.return_15d_pct)}">${num(r.return_15d_pct) ? sgn(r.return_15d_pct) : dash}</td>
           <td class="num ${dirCls(r.return_pct)}">${sgn(r.return_pct)}</td>
-          <td class="num ${dirCls(r.pnl_yuan)}">${num(r.pnl_yuan) ? `${r.pnl_yuan >= 0 ? "+" : ""}${Math.round(r.pnl_yuan).toLocaleString()}` : "—"}</td>
+          <td class="num ${dirCls(d.R)}">${fmtR(d.R)}</td>
+          <td class="num ${dirCls(r.pnl_yuan)}">${num(r.pnl_yuan) ? signedYuan(r.pnl_yuan) : "—"}</td>
           <td class="num"><button class="del-btn" data-del-id="${r.id}" title="删除" aria-label="删除">×</button></td>
-        </tr>`
-        )
+        </tr>`;
+        })
         .join("")
-    : `<tr><td colspan="8" class="empty">暂无模拟单。在右侧点击「记录模拟单」，系统会按真实行情回填 +5 / +15 日收益。</td></tr>`;
+    : `<tr><td colspan="12" class="empty">暂无模拟单。在右侧点击「记录模拟单」，会同时保存入场时的止损、盈亏比与仓位上限，用于纪律复盘。</td></tr>`;
 }
 
 async function logPaperTrade() {
   if (!state.analysis) return;
   const a = state.analysis;
+  const ps = a.risk.position_sizing;
+  const lv = computeLevels(a);
+  const equity = getEquity();
+  const price = a.quote.price;
+  const capPct = ps ? ps.max_position_pct : null;
+  const stopDistPct = ps && num(ps.effective_risk_dist_pct) ? ps.effective_risk_dist_pct : num(lv.down) ? lv.down * 100 : null;
+  // Amount: what was typed, else the cap-sized position (at least one lot), else 100k.
+  let amount = Number($("paper-amt").value) * 1e4;
+  if (!(amount > 0)) {
+    const p =
+      equity && ps
+        ? lotPlan({ price, minLot: ps.min_lot_shares || 100, step: ps.lot_step_shares || 100, capPct, riskPct: stopDistPct, equity })
+        : null;
+    amount = p ? (p.maxShares > 0 ? p.maxShares * price : p.lotCost) : 100000;
+  }
   try {
     const resp = await fetch("/api/journal", {
       method: "POST",
@@ -1494,14 +1620,29 @@ async function logPaperTrade() {
         code: a.code,
         name: a.name,
         entry_date: a.as_of_date,
-        entry_price: a.quote.price,
-        amount_yuan: 100000,
+        entry_price: price,
+        amount_yuan: Math.round(amount),
         market_regime: a.market_weather.regime,
         overall_light: a.risk.overall_light,
         note: "模拟单",
       }),
     });
     if (!resp.ok) throw new Error("记录模拟单失败");
+    const entry = await resp.json();
+    localStorage.setItem(
+      planKey(entry.id),
+      JSON.stringify({
+        stop: num(lv.stop) ? lv.stop : null,
+        stopDistPct,
+        target1: lv.targets[0] ? lv.targets[0].price : null,
+        rr: num(lv.rr) ? lv.rr : null,
+        capPct,
+        acute: !!(ps && (ps.is_acute_crash_day || ps.max_position_pct <= 0)),
+        equity,
+        structure: clean(a.risk.pullback_vs_breakdown.verdict_label),
+      })
+    );
+    $("paper-amt").value = "";
     await loadJournal();
     switchTab("journal");
   } catch (err) {
@@ -2137,6 +2278,13 @@ document.addEventListener("DOMContentLoaded", () => {
     if (tr) selectTicker(tr.dataset.code);
   });
 
+  $("boll-btn").classList.toggle("active", state.boll);
+  $("boll-btn").addEventListener("click", () => {
+    state.boll = !state.boll;
+    localStorage.setItem("cyq_boll", state.boll ? "1" : "");
+    $("boll-btn").classList.toggle("active", state.boll);
+    renderCharts();
+  });
   $("paper-btn").addEventListener("click", logPaperTrade);
   $("ai-btn").addEventListener("click", runAiDiagnosis);
   $("ai-run-btn").addEventListener("click", runAiDiagnosis);
@@ -2145,6 +2293,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const b = e.target.closest("[data-del-id]");
     if (!b) return;
     await fetch(`/api/journal/${b.dataset.delId}`, { method: "DELETE" });
+    localStorage.removeItem(planKey(b.dataset.delId));
     loadJournal();
   });
 
