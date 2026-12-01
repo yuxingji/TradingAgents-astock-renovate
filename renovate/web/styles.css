@@ -495,3 +495,32 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
 /* Fallback-feed notice */
 .r-degraded { color: var(--warn); font-size: 11px; margin: 0 0 8px; }
 .seg.disabled { opacity: 0.4; pointer-events: none; }
+
+/* Portfolio risk */
+.pf-title { padding: 12px 16px; font-size: 12px; color: var(--text); font-weight: 500; }
+.pf-title .section-note { margin-left: 8px; font-weight: 400; }
+.pf-add { display: flex; gap: 6px; align-items: center; }
+.pf-add .input { height: 24px; }
+#pf-add-code { width: 90px; }
+.pf-table .pf-shares { width: 80px; height: 22px; text-align: right; }
+.pf-table td small { color: var(--faint); font-size: 10px; margin-left: 5px; }
+.pf-table .stk { cursor: pointer; }
+.pf-table .sev { margin: 0 6px 1px 0; vertical-align: middle; }
+.r-kpi-v.bad, .pf-table .bad, .pf-cluster .bad { color: var(--risk); }
+.pf-lower { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 24px; }
+.pf-lower.hidden { display: none; }
+.pf-col .r-title { margin-bottom: 8px; }
+.pf-gap { margin-top: 18px; }
+.pf-cluster { padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 12px; }
+.pf-cl-stats { font-size: 11px; margin-top: 4px; }
+.pf-bar { display: grid; grid-template-columns: 120px 1fr 56px; align-items: center; gap: 10px; font-size: 12px; padding: 3px 0; }
+.pf-bar-k { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pf-bar-track { height: 6px; background: var(--line); border-radius: 1px; overflow: hidden; }
+.pf-bar-track i { display: block; height: 100%; background: var(--text-2); }
+.pf-bar-v { text-align: right; color: var(--text-2); }
+.pf-matrix { border-collapse: collapse; font-size: 11px; margin-bottom: 6px; }
+.pf-matrix th { color: var(--muted); font-weight: 400; padding: 4px 8px; text-align: right; white-space: nowrap; }
+.pf-matrix thead th { text-align: center; }
+.pf-matrix td { width: 64px; height: 28px; text-align: center; color: var(--text); border: 1px solid var(--bg); }
+.pf-matrix .pf-diag { color: var(--faint); }
+@media (max-width: 1240px) { .pf-lower { grid-template-columns: 1fr; } }

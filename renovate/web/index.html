@@ -17,6 +17,7 @@
     <div class="seg" id="view-tabs">
       <button class="seg-btn active" data-view="stock">个股</button>
       <button class="seg-btn" data-view="radar">资金雷达</button>
+      <button class="seg-btn" data-view="pf">组合</button>
     </div>
 
     <form id="query-form" class="query" autocomplete="off">
@@ -331,6 +332,51 @@
       </section>
     </div>
   </main>
+
+  <main class="radar hidden" id="pf-view">
+    <div class="radar-bar">
+      <div class="pf-title">组合风险体检 <span class="section-note">持仓与总资金只存本机，服务端只收到代码</span></div>
+      <div class="radar-meta">
+        <label class="acct-in"><span class="muted">总资金</span><input id="pf-equity" class="input input-num mono" type="number" min="0" step="0.1" placeholder="—" /><span class="muted">万</span></label>
+        <span class="muted mono" id="pf-time"></span>
+        <button id="pf-run" class="btn btn-primary">体检</button>
+      </div>
+    </div>
+
+    <section class="r-section">
+      <div class="r-head">
+        <span class="r-title">持仓</span>
+        <form id="pf-add" class="pf-add" autocomplete="off">
+          <input id="pf-add-code" class="input mono" placeholder="代码" maxlength="6" spellcheck="false" />
+          <input id="pf-add-shares" class="input input-num mono" type="number" min="1" step="1" placeholder="股数" />
+          <button class="btn btn-ghost" type="submit">添加</button>
+        </form>
+      </div>
+      <div id="pf-kpis" class="r-kpis hidden"></div>
+      <table class="table r-table pf-table">
+        <thead><tr>
+          <th>标的</th><th>行业</th><th class="num">股数</th><th class="num">市值</th><th class="num">权重</th>
+          <th class="num">止损</th><th class="num">止损亏损</th><th class="num">一字跌停</th><th>结构</th><th>相关簇</th><th></th>
+        </tr></thead>
+        <tbody id="pf-tbody"></tbody>
+      </table>
+      <p id="pf-note" class="fineprint"></p>
+    </section>
+
+    <section class="r-section pf-lower hidden" id="pf-lower">
+      <div class="pf-col">
+        <div class="r-title">相关簇 <span class="section-note">120 日相关 ≥ 0.70 视为同一笔赌注</span></div>
+        <div id="pf-clusters"></div>
+        <div class="r-title pf-gap">行业暴露</div>
+        <div id="pf-industry"></div>
+      </div>
+      <div class="pf-col">
+        <div class="r-title">120 日相关矩阵 <span class="section-note">后复权日收益</span></div>
+        <div id="pf-matrix"></div>
+      </div>
+    </section>
+  </main>
+
 
   <!-- Settings -->
   <div id="settings-modal" class="modal hidden">

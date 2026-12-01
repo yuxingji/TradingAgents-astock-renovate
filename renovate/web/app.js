@@ -1340,7 +1340,7 @@ const costKey = (code) => `cyq_cost_${code}`;
 let costEdited = false;
 
 function selectTicker(code) {
-  if (state.view === "radar") setView("stock");
+  if (state.view !== "stock") setView("stock");
   $("ticker-input").value = code;
   $("cost-input").value = localStorage.getItem(costKey(code)) || "";
   costEdited = false;
@@ -1597,10 +1597,15 @@ function setView(view) {
   document.querySelectorAll("#view-tabs .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
   $("workspace").classList.toggle("hidden", view !== "stock");
   $("radar-view").classList.toggle("hidden", view !== "radar");
+  $("pf-view").classList.toggle("hidden", view !== "pf");
   const url = new URL(location.href);
-  if (view === "radar") url.searchParams.set("v", "radar");
-  else url.searchParams.delete("v");
+  if (view === "stock") url.searchParams.delete("v");
+  else url.searchParams.set("v", view);
   history.replaceState(null, "", url);
+  if (view === "pf") {
+    renderPortfolio();
+    if (!pf.data && pf.holdings.length) loadPortfolio();
+  }
   if (view === "radar") {
     if (radar.pane === "core" && !radar.core) loadRadarCore();
     if (radar.pane === "spec" && !radar.spec) loadRadarSpec();
@@ -1609,6 +1614,262 @@ function setView(view) {
     state.klineChart && state.klineChart.resize();
     state.cyqChart && state.cyqChart.resize();
   }
+}
+
+/* ---------------- Portfolio risk (holdings stay in the browser) ---------------- */
+
+const PF_KEY = "cyq_portfolio";
+const pf = {
+  holdings: (() => {
+    try {
+      const v = JSON.parse(localStorage.getItem(PF_KEY) || "[]");
+      return Array.isArray(v) ? v.filter((h) => /^\d{6}$/.test(h.code)) : [];
+    } catch (_) {
+      return [];
+    }
+  })(),
+  data: null,
+  loading: false,
+  error: null,
+  ctrl: null,
+};
+const savePf = () => localStorage.setItem(PF_KEY, JSON.stringify(pf.holdings));
+const PF_BUDGET = 1; // % of account per independent bet, same as the per-trade risk budget
+
+async function loadPortfolio() {
+  const codes = pf.holdings.map((h) => h.code);
+  if (pf.ctrl) pf.ctrl.abort();
+  if (!codes.length) {
+    Object.assign(pf, { data: null, loading: false, error: null, ctrl: null });
+    return renderPortfolio();
+  }
+  const ctrl = new AbortController();
+  Object.assign(pf, { loading: true, error: null, ctrl });
+  renderPortfolio();
+  try {
+    const resp = await fetch(`/api/portfolio-risk?codes=${codes.join(",")}`, { signal: ctrl.signal });
+    const body = await resp.json();
+    if (pf.ctrl !== ctrl) return;
+    if (!resp.ok) throw new Error(typeof body.detail === "string" ? body.detail : "组合体检失败");
+    pf.data = body;
+  } catch (err) {
+    if (err.name === "AbortError" || pf.ctrl !== ctrl) return;
+    pf.error = err.message;
+  } finally {
+    if (pf.ctrl === ctrl) {
+      pf.loading = false;
+      pf.ctrl = null;
+      renderPortfolio();
+    }
+  }
+}
+
+function pfCompute() {
+  const d = pf.data;
+  const byCode = {};
+  (d ? d.items : []).forEach((x) => (byCode[x.code] = x));
+  const clusterOf = {};
+  (d ? d.clusters : []).forEach((c, i) => c.members.forEach((m) => (clusterOf[m] = i)));
+  const rows = pf.holdings.map((h) => {
+    const x = byCode[h.code];
+    const ok = x && x.data_ok && x.price > 0;
+    const mv = ok ? h.shares * x.price : null;
+    return {
+      h,
+      x,
+      ok,
+      mv,
+      stopLoss: ok && num(x.effective_risk_dist_pct) ? (mv * x.effective_risk_dist_pct) / 100 : null,
+      gapLoss: ok && num(x.gap_limit_down_loss_pct) ? (mv * x.gap_limit_down_loss_pct) / 100 : null,
+      cluster: clusterOf[h.code],
+    };
+  });
+  const sum = (k) => rows.reduce((s, r) => s + (num(r[k]) ? r[k] : 0), 0);
+  const totalMv = sum("mv");
+  const equity = getEquity();
+  const base = equity || totalMv; // percentages are of the account when known, else of holdings
+  const pct = (v) => (num(v) && base > 0 ? (v / base) * 100 : null);
+  const clusters = (d ? d.clusters : []).map((c, i) => {
+    const rs = rows.filter((r) => r.cluster === i);
+    const mv = rs.reduce((s, r) => s + (r.mv || 0), 0);
+    const loss = rs.reduce((s, r) => s + (r.stopLoss || 0), 0);
+    return { c, i, mv, loss, wPct: pct(mv), lossPct: pct(loss) };
+  });
+  const ind = {};
+  rows.forEach((r) => {
+    if (!r.ok) return;
+    const k = clean(r.x.industry_name) || "未知";
+    ind[k] = (ind[k] || 0) + r.mv;
+  });
+  const industries = Object.entries(ind)
+    .map(([name, mv]) => ({ name, mv, wPct: pct(mv) }))
+    .sort((a, b) => b.mv - a.mv);
+  return { rows, totalMv, totalStop: sum("stopLoss"), totalGap: sum("gapLoss"), equity, base, pct, clusters, industries };
+}
+
+function renderPortfolio() {
+  const tb = $("pf-tbody");
+  const d = pf.data;
+  const m = pfCompute();
+  const eqLabel = m.equity ? "总资金" : "持仓市值";
+  $("pf-time").textContent = pf.loading ? "测算中…" : d ? `截至 ${d.as_of_date}` : "";
+  $("pf-run").disabled = pf.loading || !pf.holdings.length;
+
+  if (!pf.holdings.length) {
+    tb.innerHTML = '<tr class="r-empty"><td colspan="11">输入代码和股数添加持仓。持仓只保存在本浏览器。</td></tr>';
+  } else {
+    tb.innerHTML = m.rows
+      .map((r, idx) => {
+        const x = r.x;
+        const name = x ? `<b>${esc(x.name)}</b><span>${esc(r.h.code)}</span>` : `<b>${esc(r.h.code)}</b>`;
+        const lossPct = m.pct(r.stopLoss);
+        const over = m.equity && num(lossPct) && lossPct > PF_BUDGET;
+        const err = x && !x.data_ok ? `<span class="warn">${esc(clean(x.error_reason || "数据获取失败"))}</span>` : "";
+        return `<tr data-idx="${idx}">
+          <td class="stk">${name}${x && x.asset_type === "etf" ? ' <span class="tag">ETF</span>' : ""}</td>
+          <td class="muted">${x ? esc(clean(x.industry_name)) : ""}</td>
+          <td class="num"><input class="input input-num mono pf-shares" type="number" min="1" step="1" value="${r.h.shares}" /></td>
+          <td class="num mono">${r.ok ? fmtYuan(r.mv) : "—"}</td>
+          <td class="num mono">${r.ok ? `${fx(m.pct(r.mv), 1)}%` : "—"}</td>
+          <td class="num mono">${r.ok ? `${fx(x.stop_price, x.asset_type === "etf" ? 3 : 2)}<small> −${fx(x.effective_risk_dist_pct, 1)}%</small>` : err || "—"}</td>
+          <td class="num mono ${over ? "bad" : ""}">${num(r.stopLoss) ? `${fmtYuan(r.stopLoss)}<small>${fx(lossPct, 2)}%</small>` : "—"}</td>
+          <td class="num mono">${num(r.gapLoss) ? `${fmtYuan(r.gapLoss)}<small>−${fx(x.gap_limit_down_loss_pct, 0)}%</small>` : "—"}</td>
+          <td>${r.ok ? `<span class="sev sev-${esc(x.overall_light)}"></span>${esc(clean(x.structure_label))}` : ""}</td>
+          <td>${r.cluster !== undefined ? `<span class="tag tag-warn">簇 ${r.cluster + 1}</span>` : ""}</td>
+          <td class="num"><button class="btn btn-icon pf-del" title="移除">×</button></td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  const kpis = $("pf-kpis");
+  if (d && m.totalMv > 0) {
+    const worstCluster = m.clusters.reduce((a, c) => (!a || c.loss > a.loss ? c : a), null);
+    const kpi = (k, v, sub, bad) =>
+      `<div class="r-kpi"><span class="r-kpi-k">${k}</span><span class="r-kpi-v ${bad ? "bad" : ""}">${v}</span><span class="r-kpi-s">${sub}</span></div>`;
+    kpis.innerHTML = [
+      kpi("持仓市值", fmtYuan(m.totalMv), m.equity ? `占总资金 ${fx((m.totalMv / m.equity) * 100, 1)}%` : "未填总资金，以下比例按持仓市值计"),
+      kpi("全部止损同时触发", `${fx(m.pct(m.totalStop), 2)}%<small>${eqLabel}</small>`, `${fmtYuan(m.totalStop)} · 含板块 P95 止损滑点`),
+      kpi("全部一字跌停一日", `${fx(m.pct(m.totalGap), 2)}%<small>${eqLabel}</small>`, `${fmtYuan(m.totalGap)} · 按各板块跌停幅度`),
+      worstCluster
+        ? kpi(
+            "最大相关簇止损亏损",
+            `${fx(worstCluster.lossPct, 2)}%<small>${eqLabel}</small>`,
+            `簇 ${worstCluster.i + 1} · ${worstCluster.c.members.length} 只按一笔计，预算 ${PF_BUDGET}%`,
+            m.equity && worstCluster.lossPct > PF_BUDGET
+          )
+        : kpi("相关簇", "无", "没有 120 日相关 ≥ 0.70 的持仓组合"),
+    ].join("");
+    kpis.classList.remove("hidden");
+  } else {
+    kpis.classList.add("hidden");
+  }
+
+  const notes = [];
+  if (pf.error) notes.push(`<span class="warn">${esc(pf.error)}</span>`);
+  if (d) {
+    if (d.upstream_failed) notes.push(`<span class="warn">行情源暂不可用：${esc(clean(d.upstream_error || ""))}</span>`);
+    (d.warnings || []).forEach((w) => notes.push(`<span class="warn">${esc(clean(w))}</span>`));
+    notes.push("止损亏损 = 市值 × 止损距离（含板块 P95 止损滑点），按现价到止损价计，不含已有浮盈浮亏。一字跌停 = 单日按板块跌停幅度全部跌停的压力测算，连续跌停会更多。");
+    notes.push(esc(clean(d.disclaimer)));
+  }
+  if (pf.data && pf.holdings.some((h) => !pf.data.items.find((x) => x.code === h.code))) notes.unshift('<span class="warn">有新加入的持仓尚未体检，点"体检"更新。</span>');
+  $("pf-note").innerHTML = notes.join("<br/>");
+
+  const lower = $("pf-lower");
+  lower.classList.toggle("hidden", !d);
+  if (!d) return;
+
+  $("pf-clusters").innerHTML = m.clusters.length
+    ? m.clusters
+        .map((c) => {
+          const bad = m.equity && num(c.lossPct) && c.lossPct > PF_BUDGET;
+          return `<div class="pf-cluster">
+            <div><span class="tag tag-warn">簇 ${c.i + 1}</span> ${c.c.member_names.map(esc).join(" · ")}</div>
+            <div class="mono muted pf-cl-stats">相关 ${fx(c.c.min_corr, 2)}–${fx(c.c.max_corr, 2)}（均 ${fx(c.c.avg_corr, 2)}） · 合计权重 ${fx(c.wPct, 1)}% · 合计止损亏损 <span class="${bad ? "bad" : ""}">${fx(c.lossPct, 2)}%</span>${m.equity ? `（预算 ${PF_BUDGET}%）` : ""}</div>
+          </div>`;
+        })
+        .join("")
+    : '<div class="fineprint">没有 120 日相关 ≥ 0.70 的持仓组合。</div>';
+
+  const maxW = Math.max(...m.industries.map((i) => i.wPct || 0), 1);
+  $("pf-industry").innerHTML = m.industries
+    .map(
+      (i) => `<div class="pf-bar"><span class="pf-bar-k">${esc(i.name)}</span><span class="pf-bar-track"><i style="width:${((i.wPct || 0) / maxW) * 100}%"></i></span><span class="mono pf-bar-v">${fx(i.wPct, 1)}%</span></div>`
+    )
+    .join("");
+
+  const cm = d.corr_matrix;
+  const nameOf = (c) => {
+    const x = d.items.find((i) => i.code === c);
+    return x ? x.name : c;
+  };
+  const cell = (v, i, j) => {
+    if (i === j) return '<td class="pf-diag">—</td>';
+    if (!num(v)) return '<td class="muted" title="重叠交易日不足">n/a</td>';
+    const a = Math.min(Math.abs(v), 1) * 0.75;
+    const bg = v >= 0 ? `rgba(217,164,65,${a})` : `rgba(91,141,239,${a})`;
+    return `<td class="mono" style="background:${bg}">${fx(v, 2)}</td>`;
+  };
+  $("pf-matrix").innerHTML = `<table class="pf-matrix"><thead><tr><th></th>${cm.codes.map((c) => `<th>${esc(nameOf(c))}</th>`).join("")}</tr></thead><tbody>${cm.codes
+    .map((c, i) => `<tr><th>${esc(nameOf(c))}</th>${cm.corr120[i].map((v, j) => cell(v, i, j)).join("")}</tr>`)
+    .join("")}</tbody></table><div class="fineprint">黄色为正相关（同涨同跌），蓝色为负相关，颜色越深越强。</div>`;
+}
+
+function setupPortfolio() {
+  const eq = Number(localStorage.getItem(EQUITY_KEY));
+  $("pf-equity").value = eq > 0 ? String(eq) : "";
+  $("pf-equity").addEventListener("input", (e) => {
+    const v = Number(e.target.value);
+    if (v > 0) localStorage.setItem(EQUITY_KEY, String(v));
+    else localStorage.removeItem(EQUITY_KEY);
+    $("equity-input").value = v > 0 ? String(v) : "";
+    renderLotBox();
+    renderSubs();
+    renderPortfolio();
+  });
+  $("pf-add").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const code = $("pf-add-code").value.trim();
+    const shares = Math.floor(Number($("pf-add-shares").value));
+    if (!/^\d{6}$/.test(code) || !(shares > 0)) {
+      showError("请输入 6 位代码和股数");
+      return;
+    }
+    clearError();
+    const ex = pf.holdings.find((h) => h.code === code);
+    if (ex) ex.shares = shares;
+    else if (pf.holdings.length >= 20) return showError("最多 20 只持仓");
+    else pf.holdings.push({ code, shares });
+    savePf();
+    $("pf-add-code").value = "";
+    $("pf-add-shares").value = "";
+    $("pf-add-code").focus();
+    renderPortfolio();
+  });
+  $("pf-run").addEventListener("click", loadPortfolio);
+  $("pf-tbody").addEventListener("click", (e) => {
+    const tr = e.target.closest("tr[data-idx]");
+    if (!tr) return;
+    if (e.target.closest(".pf-del")) {
+      pf.holdings.splice(Number(tr.dataset.idx), 1);
+      savePf();
+      if (pf.data) loadPortfolio();
+      else renderPortfolio();
+    } else if (e.target.closest(".stk")) {
+      selectTicker(pf.holdings[Number(tr.dataset.idx)].code);
+    }
+  });
+  $("pf-tbody").addEventListener("change", (e) => {
+    if (!e.target.classList.contains("pf-shares")) return;
+    const tr = e.target.closest("tr[data-idx]");
+    const v = Math.floor(Number(e.target.value));
+    if (v > 0) {
+      pf.holdings[Number(tr.dataset.idx)].shares = v;
+      savePf();
+    }
+    renderPortfolio();
+  });
 }
 
 function radarLoading(tbodyId, cols, text) {
@@ -1820,7 +2081,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   $("query-form").addEventListener("submit", (e) => {
     e.preventDefault();
-    if (state.view === "radar") setView("stock");
+    if (state.view !== "stock") setView("stock");
     loadAnalysis();
   });
 
@@ -1857,6 +2118,8 @@ document.addEventListener("DOMContentLoaded", () => {
     else localStorage.removeItem(EQUITY_KEY);
     renderLotBox();
     renderSubs();
+    $("pf-equity").value = v > 0 ? String(v) : "";
+    renderPortfolio();
   });
   $("subs-sort").addEventListener("click", (e) => {
     const b = e.target.closest(".seg-btn");
@@ -1897,6 +2160,8 @@ document.addEventListener("DOMContentLoaded", () => {
   $("cost-input").value = qs.get("c") || localStorage.getItem(costKey($("ticker-input").value)) || "";
   loadAnalysis();
   setupRadar();
+  setupPortfolio();
+  if (qs.get("v") === "pf") setView("pf");
   if (qs.get("v") === "radar") {
     if (qs.get("rp") === "spec") document.querySelector('#radar-tabs [data-rpane="spec"]').click();
     setView("radar");
