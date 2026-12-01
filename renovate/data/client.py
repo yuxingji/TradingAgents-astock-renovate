@@ -1855,6 +1855,95 @@ class AShareDataClient:
         all_periods.sort(key=lambda x: x["report_date"], reverse=True)
         return all_periods[:max_periods]
 
+    def fetch_financial_summary_lite(
+        self,
+        code: str,
+        as_of_date: str | None = None,
+        max_periods: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Lightweight 1-call PIT financial summary for watchlist red-flag checks (cached 12h).
+
+        If full `fin_raw_v1:{code}` is already cached, delegates to `fetch_financial_statements`
+        for zero extra network calls. Otherwise fetches ONLY `RPT_F10_FINANCE_MAINFINADATA`
+        (1 HTTP call instead of 3), using `ZCFZL` for debt ratio and `MGJYXJJE / EPSJB` for
+        operating-cashflow-to-profit ratio, strictly filtered by `NOTICE_DATE <= as_of_date`.
+        """
+        cutoff = parse_as_of_date(as_of_date)
+        if self.cache.get(f"fin_raw_v1:{code}") is not None:
+            return self.fetch_financial_statements(code=code, as_of_date=cutoff, max_periods=max_periods)
+
+        cache_key = f"fin_lite_v1:{code}"
+        raw_rows = self.cache.get(cache_key)
+        if raw_rows is None:
+            try:
+                j = self._query_datacenter(
+                    "RPT_F10_FINANCE_MAINFINADATA",
+                    code,
+                    columns=(
+                        "REPORT_DATE,NOTICE_DATE,REPORT_DATE_NAME,TOTALOPERATEREVE,TOTALOPERATEREVETZ,"
+                        "PARENTNETPROFIT,PARENTNETPROFITTZ,KCFJCXSYJLR,KCFJCXSYJLRTZ,"
+                        "XSMLL,XSJLL,ROEJQ,EPSJB,BPS,ZCFZL,MGJYXJJE"
+                    ),
+                    sort_columns="REPORT_DATE",
+                    page_size=12,
+                )
+                raw_rows = (j.get("result") or {}).get("data") or []
+                if raw_rows:
+                    self.cache.set(cache_key, raw_rows, ttl_seconds=3600 * 12)
+            except Exception as exc:
+                logger.warning("Lite financial fetch failed for %s: %s", code, exc)
+                raw_rows = []
+
+        def _norm_d(val: Any) -> str:
+            s = str(val or "").strip()
+            return s[:10] if len(s) >= 10 else ""
+
+        out: list[dict[str, Any]] = []
+        seen_rd: set[str] = set()
+        for r in raw_rows:
+            nd, rd = _norm_d(r.get("NOTICE_DATE")), _norm_d(r.get("REPORT_DATE"))
+            if not nd or not rd or nd > cutoff or rd in seen_rd:
+                continue
+            seen_rd.add(rd)
+            rev = self._safe_opt_float(r.get("TOTALOPERATEREVE"))
+            np_val = self._safe_opt_float(r.get("PARENTNETPROFIT"))
+            ded_val = self._safe_opt_float(r.get("KCFJCXSYJLR"))
+            eps_val = self._safe_opt_float(r.get("EPSJB"))
+            ocf_ps = self._safe_opt_float(r.get("MGJYXJJE"))
+            ocf_ratio: float | None = None
+            ocf_yi: float | None = None
+            if ocf_ps is not None and eps_val is not None and eps_val > 0 and np_val is not None and np_val > 0:
+                ocf_ratio = round(ocf_ps / eps_val, 2)
+                ocf_yi = round((np_val * (ocf_ps / eps_val)) / 1e8, 2)
+
+            out.append(
+                {
+                    "report_date": rd,
+                    "notice_date": nd,
+                    "report_name": str(r.get("REPORT_DATE_NAME") or rd).strip(),
+                    "revenue_yi": round(rev / 1e8, 2) if rev is not None else None,
+                    "revenue_yoy_pct": self._round_opt(r.get("TOTALOPERATEREVETZ"), 2),
+                    "net_profit_yi": round(np_val / 1e8, 2) if np_val is not None else None,
+                    "net_profit_yoy_pct": self._round_opt(r.get("PARENTNETPROFITTZ"), 2),
+                    "deduct_profit_yi": round(ded_val / 1e8, 2) if ded_val is not None else None,
+                    "deduct_profit_yoy_pct": self._round_opt(r.get("KCFJCXSYJLRTZ"), 2),
+                    "gross_margin_pct": self._round_opt(r.get("XSMLL"), 2),
+                    "net_margin_pct": self._round_opt(r.get("XSJLL"), 2),
+                    "roe_pct": self._round_opt(r.get("ROEJQ"), 2),
+                    "ocf_yi": ocf_yi,
+                    "ocf_to_net_profit": ocf_ratio,
+                    "debt_ratio_pct": self._round_opt(r.get("ZCFZL"), 2),
+                    "current_ratio": None,
+                    "eps": self._round_opt(r.get("EPSJB"), 3),
+                    "bps": self._round_opt(r.get("BPS"), 3),
+                }
+            )
+            if len(out) >= max_periods:
+                break
+
+        out.sort(key=lambda x: x["report_date"], reverse=True)
+        return out
+
     def fetch_valuation_history(
         self,
         code: str,

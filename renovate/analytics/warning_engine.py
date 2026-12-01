@@ -85,9 +85,18 @@ def _lot_rules(code: str) -> tuple[int, int]:
     return 100, 100
 
 
-def _board_meta(code: str) -> tuple[str, Literal["10cm", "20cm", "30cm"], int]:
-    """Return (board_name, board_group, daily_limit_pct_int) for an A-share code."""
+def _is_etf_code(code: str) -> bool:
     c = str(code or "").strip()
+    return c.isdigit() and len(c) == 6 and c.startswith(("51", "56", "58", "15", "16"))
+
+
+def _board_meta(code: str) -> tuple[str, Literal["10cm", "20cm", "30cm"], int]:
+    """Return (board_name, board_group, daily_limit_pct_int) for an A-share stock or ETF code."""
+    c = str(code or "").strip()
+    if _is_etf_code(c):
+        if c.startswith("588"):
+            return "行业ETF", "20cm", 20
+        return "行业ETF", "10cm", 10
     if c.startswith(("688", "689")):
         return "科创板", "20cm", 20
     if c.startswith(("300", "301")):
@@ -96,6 +105,42 @@ def _board_meta(code: str) -> tuple[str, Literal["10cm", "20cm", "30cm"], int]:
         return "北交所", "30cm", 30
     grp = _board_group(c) if c else "10cm"
     return "主板", grp, 10
+
+
+def _compute_etf_own_slippage(df: pd.DataFrame, b_limit: int) -> tuple[float, float, float]:
+    """Estimate ETF slippage strictly from the ETF's own historical K-line (never stock limit-down stats).
+
+    Returns positive magnitudes `(p95_overnight_gap_down_pct, avg_overnight_gap_down_pct, max_single_day_drop_pct)`:
+    - `p95` / `avg`: 95th percentile & mean of down-opening overnight gaps `(prev_close - open) / prev_close`
+      across trailing 750 bars (realistic overnight stop slippage for liquid market-maker ETFs).
+    - `worst`: ETF's own historical maximum single-day close-to-close drop magnitude over trailing 750 bars.
+    """
+    if df is None or len(df) < 10:
+        return 0.50, 0.20, float(b_limit)
+
+    tail = df.tail(750).copy()
+    prev_c = tail["close"].astype(float).shift(1)
+    opens = tail["open"].astype(float)
+    closes = tail["close"].astype(float)
+
+    valid = (prev_c > 0) & (opens > 0) & (closes > 0)
+    gap_down = ((prev_c - opens) / prev_c * 100.0)[valid]
+    gap_down = gap_down[(gap_down > 0.0) & (gap_down <= b_limit + 0.5)]
+
+    day_drop = ((prev_c - closes) / prev_c * 100.0)[valid]
+    day_drop = day_drop[(day_drop > 0.0) & (day_drop <= b_limit + 0.5)]
+
+    if len(gap_down) >= 15:
+        p95_val = round(float(np.percentile(gap_down.to_numpy(dtype=np.float64), 95)), 2)
+        avg_val = round(float(gap_down.mean()), 2)
+    elif len(gap_down) >= 3:
+        p95_val = round(float(gap_down.max()), 2)
+        avg_val = round(float(gap_down.mean()), 2)
+    else:
+        p95_val, avg_val = 0.50, 0.20
+
+    worst_val = round(float(day_drop.max()), 2) if len(day_drop) >= 3 else float(b_limit)
+    return p95_val, avg_val, worst_val
 
 
 def _compute_atr14_pct(df: pd.DataFrame) -> float:
@@ -907,9 +952,19 @@ def evaluate_risk_dashboard(
     report = backtest_report if backtest_report is not None else _load_backtest_report()
 
     # Position sizing plan: min(market_regime_cap, 1% risk budget / effective_risk_dist)
-    # Uses p95 slippage of triggered stops per board (not average over ~90% zero-slip stops, not 1-trade outlier)
+    # Stocks use p95 stop slippage from CSI300 hfq backtest; ETFs use the ETF's own historical
+    # overnight gap-down P95 & single-day max drop (never individual-stock limit-down stats).
     b_name, b_group, b_limit = _board_meta(code)
-    emp_p95_slip, emp_avg_slip, emp_worst_slip = _lookup_board_slippage(b_group, report)
+    is_etf = _is_etf_code(code)
+    if is_etf:
+        emp_p95_slip, emp_avg_slip, emp_worst_slip = _compute_etf_own_slippage(df, b_limit)
+        slippage_basis = "ETF自身历史隔夜低开P95 / 历史最大单日跌幅（非个股跌停统计）"
+        slip_label = f"ETF自身历史隔夜低开P95 {emp_p95_slip:.2f}%"
+    else:
+        emp_p95_slip, emp_avg_slip, emp_worst_slip = _lookup_board_slippage(b_group, report)
+        slippage_basis = f"个股回测{b_group}板块止损滑点P95"
+        slip_label = f"{b_group}板块止损滑点P95 {emp_p95_slip:.2f}%"
+
     base_risk_dist_pct = max(downside_pct or 0.0, atr14_pct_val)
     effective_risk_dist_pct = round(base_risk_dist_pct + emp_p95_slip, 2)
     risk_per_trade_pct = 1.0
@@ -940,7 +995,7 @@ def evaluate_risk_dashboard(
             binding_constraint = "market_regime"
         sizing_reasons = [
             f"大盘环境（{market_weather.regime_label}）对应上限 {market_regime_cap_pct:.0f}%",
-            f"有效止损风险距离 {effective_risk_dist_pct:.2f}%（止损/ATR14 {base_risk_dist_pct:.2f}% + {b_group}板块止损滑点P95 {emp_p95_slip:.2f}%），按单笔亏损 ≤1% 对应仓位 {risk_budget_cap_pct:.1f}%",
+            f"有效止损风险距离 {effective_risk_dist_pct:.2f}%（止损/ATR14 {base_risk_dist_pct:.2f}% + {slip_label}），按单笔亏损 ≤1% 对应仓位 {risk_budget_cap_pct:.1f}%",
             f"取较小值 -> 单票仓位上限 {max_position_pct:.1f}%",
         ]
 
@@ -949,12 +1004,19 @@ def evaluate_risk_dashboard(
         if max_position_pct > 0
         else 0.0
     )
-    board_warning = (
-        f"{b_name} ±{b_limit}% 涨跌幅，隔夜跳空可能直接穿越止损位"
-        f"（沪深300后复权回测该板块止损滑点P95 {emp_p95_slip:.2f}%，历史最差 {emp_worst_slip:.1f}%）"
-        if b_limit >= 20
-        else None
-    )
+    if is_etf:
+        board_warning = (
+            f"ETF 滑点按自身历史估算（隔夜低开P95 {emp_p95_slip:.2f}%，历史单日最大跌幅 {emp_worst_slip:.2f}%，非个股跌停统计）"
+            if b_limit >= 20
+            else None
+        )
+    else:
+        board_warning = (
+            f"{b_name} ±{b_limit}% 涨跌幅，隔夜跳空可能直接穿越止损位"
+            f"（沪深300后复权回测该板块止损滑点P95 {emp_p95_slip:.2f}%，历史最差 {emp_worst_slip:.1f}%）"
+            if b_limit >= 20
+            else None
+        )
 
     min_lot_shares, lot_step_shares = _lot_rules(code)
     position_sizing = PositionSizingPlan(
@@ -971,6 +1033,7 @@ def evaluate_risk_dashboard(
         empirical_p95_slippage_pct=emp_p95_slip,
         empirical_avg_slippage_pct=emp_avg_slip,
         empirical_worst_slippage_pct=emp_worst_slip,
+        slippage_basis=slippage_basis,
         stress_loss_at_cap_pct=stress_loss_at_cap_pct,
         is_acute_crash_day=market_weather.is_acute_crash_day,
         binding_constraint=binding_constraint,

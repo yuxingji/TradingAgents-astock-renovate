@@ -19,6 +19,7 @@ from renovate.analytics.radar import build_fund_flow_radar, build_speculative_ra
 from renovate.analytics.substitutes import build_substitutes
 from renovate.analytics.valuation import build_valuation_analysis
 from renovate.analytics.warning_engine import evaluate_risk_dashboard
+from renovate.analytics.watchlist_scan import build_watchlist_scan
 from renovate.config import AppConfig
 from renovate.data.client import AShareDataClient, is_historical_date, parse_as_of_date
 from renovate.data.models import (
@@ -34,6 +35,7 @@ from renovate.data.models import (
     SpeculativeRadarResponse,
     SubstitutesResponse,
     ValuationAnalysisResponse,
+    WatchlistScanResponse,
 )
 from renovate.storage.journal import PaperTradeJournal
 
@@ -330,6 +332,23 @@ def create_app(
         except Exception as exc:
             logger.exception("Portfolio risk check failed for %s", codes)
             raise HTTPException(status_code=502, detail=f"组合风险体检计算失败：{exc}") from exc
+
+    @app.get("/api/watchlist-scan", response_model=WatchlistScanResponse)
+    def watchlist_scan(
+        codes: str = Query(..., min_length=1, max_length=384),
+        as_of_date: str | None = None,
+    ) -> WatchlistScanResponse:
+        try:
+            return build_watchlist_scan(
+                client=client,
+                raw_codes=codes,
+                as_of_date=as_of_date,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Watchlist scan failed for %s", codes)
+            raise HTTPException(status_code=502, detail=f"自选股批量扫描失败：{exc}") from exc
 
     @app.get("/api/analyze", response_model=AnalysisResponse)
     def analyze(

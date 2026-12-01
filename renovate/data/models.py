@@ -204,6 +204,7 @@ class PositionSizingPlan(BaseModel):
     empirical_p95_slippage_pct: float = 0.0
     empirical_avg_slippage_pct: float = 0.0
     empirical_worst_slippage_pct: float = 0.0
+    slippage_basis: str = "个股回测板块止损滑点P95"
     stress_loss_at_cap_pct: float | None = None
     is_acute_crash_day: bool = False
     binding_constraint: Literal["acute_crash", "market_regime", "risk_budget"]
@@ -305,6 +306,15 @@ class PaperTradeCreate(BaseModel):
     market_regime: str = ""
     overall_light: str = "red"
     note: str = "手痒模拟抄底"
+    # Batch 8: Optional entry-plan snapshot (server never stores total account capital)
+    stop_price: float | None = None
+    stop_dist_pct: float | None = None
+    target_1: float | None = None
+    risk_reward_ratio: float | None = None
+    cap_pct: float | None = None
+    weight_pct: float | None = None
+    acute_crash_day: bool | None = None
+    structure_label: str | None = None
 
 
 class PaperTradeEntry(BaseModel):
@@ -318,12 +328,29 @@ class PaperTradeEntry(BaseModel):
     overall_light: str
     note: str
     created_at: str
+    # Entry-plan snapshot fields (null for legacy trades)
+    stop_price: float | None = None
+    stop_dist_pct: float | None = None
+    target_1: float | None = None
+    risk_reward_ratio: float | None = None
+    cap_pct: float | None = None
+    weight_pct: float | None = None
+    acute_crash_day: bool | None = None
+    structure_label: str | None = None
+    # Realized settlement fields
     latest_price: float | None = None
     latest_date: str | None = None
     return_pct: float | None = None
     pnl_yuan: float | None = None
     return_5d_pct: float | None = None
     return_15d_pct: float | None = None
+    # Batch 8: Path-dependent risk & stop-execution settlement
+    min_low_since_entry: float | None = None
+    max_high_since_entry: float | None = None
+    mae_pct: float | None = None
+    mfe_pct: float | None = None
+    stop_hit_date: str | None = None
+    exit_if_stopped_pct: float | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -651,6 +678,7 @@ class PortfolioRiskItem(BaseModel):
     downside_pct: float | None = None
     effective_risk_dist_pct: float | None = None
     empirical_worst_slippage_pct: float | None = None
+    slippage_basis: str = ""
     gap_limit_down_loss_pct: float | None = None
     overall_light: Literal["red", "yellow", "green"] | None = None
     structure_label: str = ""
@@ -689,4 +717,49 @@ class PortfolioRiskResponse(BaseModel):
     disclaimer: str = (
         "仅基于后复权日收益率相关性（默认阈值 0.70）与各标的独立止损距离/板块滑点输出客观数学测算；"
         "服务端不接收、不存储持仓股数、成本或账户资金，历史相关性不代表未来同步，不构成投资建议。"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Batch 8: Watchlist Batch Scan (Up to 30 A-share Stocks / ETFs)
+# ---------------------------------------------------------------------------
+
+
+class WatchlistScanItem(BaseModel):
+    code: str
+    name: str
+    asset_type: Literal["stock", "etf"] = "stock"
+    price: float | None = None
+    change_pct: float | None = None
+    overall_light: Literal["red", "yellow", "green"] | None = None
+    structure_verdict: str = ""
+    structure_label: str = ""
+    stop_price: float | None = None
+    target_1: float | None = None
+    dist_to_stop_pct: float | None = None
+    dist_to_target_pct: float | None = None
+    risk_reward_ratio: float | None = None
+    max_position_pct: float | None = None
+    binding_constraint: Literal["acute_crash", "market_regime", "risk_budget"] | None = None
+    hard_warning_codes: list[str] = Field(default_factory=list)
+    historical_pattern_hit: str | None = None
+    fin_red_flag_count: int | None = None
+    data_ok: bool = True
+    error_reason: str | None = None
+
+
+class WatchlistScanResponse(BaseModel):
+    as_of_date: str
+    is_historical: bool = False
+    codes: list[str] = Field(default_factory=list)
+    market_weather_regime: str = ""
+    market_weather_label: str = ""
+    items: list[WatchlistScanItem] = Field(default_factory=list)
+    scanned_count: int = 0
+    failed_count: int = 0
+    upstream_failed: bool = False
+    upstream_error: str | None = None
+    warnings: list[str] = Field(default_factory=list)
+    disclaimer: str = (
+        "批量扫描复用单票筹码风控与 PIT 财报红旗引擎，仅客观汇总结构、止损阻力、仓位上限与警报事实，不构成投资建议。"
     )

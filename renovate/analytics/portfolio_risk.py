@@ -439,6 +439,7 @@ def build_portfolio_risk(
             down_pct = rr.downside_pct if rr is not None else None
             eff_dist = ps.effective_risk_dist_pct if ps is not None else down_pct
             worst_slip = ps.empirical_worst_slippage_pct if ps is not None else None
+            slip_basis = ps.slippage_basis if ps is not None else ""
             atr14 = rr.atr14_pct if rr is not None else None
 
             return (
@@ -456,6 +457,7 @@ def build_portfolio_risk(
                     downside_pct=down_pct,
                     effective_risk_dist_pct=eff_dist,
                     empirical_worst_slippage_pct=worst_slip,
+                    slippage_basis=slip_basis,
                     gap_limit_down_loss_pct=gap_loss,
                     overall_light=risk.overall_light,
                     structure_label=risk.pullback_vs_breakdown.verdict_label,
