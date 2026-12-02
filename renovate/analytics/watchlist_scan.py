@@ -75,10 +75,11 @@ def _get_fin_red_flag_count(
     client: AShareDataClient,
     code: str,
     cutoff: str,
+    is_hist: bool = False,
 ) -> int | None:
-    """Compute PIT financial red-flag count using valuation rules, cached daily per (code, cutoff)."""
+    """Compute PIT financial red-flag count using valuation rules, cached with market-aware TTL."""
     cache_obj = getattr(client, "cache", None)
-    cache_key = f"fin_red_flag_cnt_v1:{code}:{cutoff}"
+    cache_key = f"fin_red_flag_cnt_v1:{code}:{cutoff if is_hist else 'latest'}"
     if cache_obj is not None:
         cached = cache_obj.get(cache_key)
         if cached is not None and "count" in cached:
@@ -126,7 +127,7 @@ def _get_fin_red_flag_count(
     flags = evaluate_financial_red_flags(periods, industry_name=industry_name)
     count = len(flags)
     if cache_obj is not None:
-        cache_obj.set(cache_key, {"count": count}, ttl_seconds=3600 * 24)
+        cache_obj.set(cache_key, {"count": count}, ttl_seconds=_compute_cache_ttl(is_hist))
     return count
 
 
@@ -266,7 +267,7 @@ def build_watchlist_scan(
 
             fin_flag_cnt: int | None = None
             if a_type == "stock":
-                fin_flag_cnt = _get_fin_red_flag_count(client, code, cutoff)
+                fin_flag_cnt = _get_fin_red_flag_count(client, code, cutoff, is_hist=hist)
 
             item = WatchlistScanItem(
                 code=code,
@@ -343,7 +344,7 @@ def build_watchlist_scan(
     partial_count = sum(1 for it in items if it.data_ok and it.extras_partial)
     if partial_count > 0:
         warnings.append(
-            f"{partial_count} 只标的附加数据（如主力资金流）暂缺，已标为 extras_partial"
+            f"{partial_count} 只标的的主力资金流等附加数据暂缺，资金流类警报暂未检测"
         )
 
     actual_as_of = max(actual_dates) if actual_dates else cutoff

@@ -40,6 +40,8 @@ class AppConfig:
     em_min_interval: float = 0.8
     cache_db_path: Path = DATA_DIR / "market_cache.sqlite3"
     journal_db_path: Path = DATA_DIR / "journal.sqlite3"
+    watchlist_db_path: Path = DATA_DIR / "watchlist.sqlite3"
+    enable_scheduler: bool = True
     llm_base_url: str = "https://api.deepseek.com/v1"
     llm_model: str = "deepseek-chat"
     llm_api_key: str = ""
@@ -50,10 +52,12 @@ class AppConfig:
     def from_env(cls) -> "AppConfig":
         load_dotenv_file()
         DATA_DIR.mkdir(parents=True, exist_ok=True)
+        sched_env = os.environ.get("RENOVATE_ENABLE_SCHEDULER", "1").strip().lower()
         return cls(
             host=os.environ.get("RENOVATE_HOST", "127.0.0.1"),
             port=int(os.environ.get("RENOVATE_PORT", "8765")),
             em_min_interval=float(os.environ.get("EM_MIN_INTERVAL", "0.8")),
+            enable_scheduler=sched_env not in ("0", "false", "no", "off"),
             llm_base_url=os.environ.get("LLM_BASE_URL", "https://api.deepseek.com/v1").strip(),
             llm_model=os.environ.get("LLM_MODEL", "deepseek-chat").strip(),
             llm_api_key=os.environ.get("LLM_API_KEY", "").strip(),

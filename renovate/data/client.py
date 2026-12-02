@@ -23,7 +23,7 @@ from typing import Any
 import pandas as pd
 import requests
 
-from renovate.config import AppConfig, market_today
+from renovate.config import MARKET_TZ, AppConfig, market_today
 from renovate.data.cache import SqliteTTLCache
 from renovate.data.models import (
     DragonTigerRecord,
@@ -472,7 +472,7 @@ class AShareDataClient:
                         "rows": df.to_dict(orient="records"),
                         "turnover_estimated": turnover_estimated,
                     },
-                    ttl_seconds=1800,
+                    ttl_seconds=self._market_day_ttl(hist),
                 )
 
         if df.empty:
@@ -753,7 +753,7 @@ class AShareDataClient:
             target = target + timedelta(days=1)
             while target.weekday() >= 5:
                 target = target + timedelta(days=1)
-        return max(600, min(int((target - now).total_seconds()), 3600 * 24))
+        return max(600, min(int((target - now).total_seconds()), 3600 * 72))
 
     def fetch_stock_extras(
         self,
@@ -763,9 +763,9 @@ class AShareDataClient:
     ) -> StockExtras:
         """Fetch A-share chip-adjacent risk data (holders, lockups, dragon-tiger, fund flow).
 
-        Each sub-source is cached daily per `(code, cutoff)` ONLY on successful retrieval so
-        transient upstream failures (e.g. `push2his` fund-flow outage) never poison the daily
-        cache and always surface honestly in `data_warnings` (`extras_partial=True`).
+        Each sub-source is cached with market-aware TTL ONLY on successful retrieval so
+        after-close pre-warm stays hot through next trading day 09:15, while transient
+        upstream failures never poison cache and always surface in `data_warnings`.
         ETFs skip stock-only corporate disclosures (holders/lockups/LHB).
         """
         cutoff = parse_as_of_date(as_of_date)
@@ -777,9 +777,9 @@ class AShareDataClient:
             lockups: list[LockupRecord] = []
             dragon_tiger: list[DragonTigerRecord] = []
         else:
-            holders = self._fetch_holder_count(code, cutoff, warnings)
-            lockups = self._fetch_lockups(code, cutoff, warnings)
-            dragon_tiger = self._fetch_dragon_tiger(code, cutoff, warnings) if include_dragon_tiger else []
+            holders = self._fetch_holder_count(code, cutoff, hist, warnings)
+            lockups = self._fetch_lockups(code, cutoff, hist, warnings)
+            dragon_tiger = self._fetch_dragon_tiger(code, cutoff, hist, warnings) if include_dragon_tiger else []
 
         ff_5d, ff_today = self._fetch_fund_flow(code, cutoff, hist, warnings)
 
@@ -792,8 +792,14 @@ class AShareDataClient:
             data_warnings=warnings,
         )
 
-    def _fetch_holder_count(self, code: str, cutoff: str, warnings: list[str]) -> list[HolderRecord]:
-        cache_key = f"extras_holders_v1:{code}:{cutoff}"
+    def _fetch_holder_count(
+        self,
+        code: str,
+        cutoff: str,
+        is_hist: bool,
+        warnings: list[str],
+    ) -> list[HolderRecord]:
+        cache_key = f"extras_holders_v1:{code}:{cutoff if is_hist else 'latest'}"
         cached = self.cache.get(cache_key)
         if cached is not None:
             return [HolderRecord(**item) for item in cached]
@@ -832,15 +838,21 @@ class AShareDataClient:
                     )
                 )
             out = records[:6]
-            self.cache.set(cache_key, [rec.model_dump() for rec in out], ttl_seconds=3600 * 24)
+            self.cache.set(cache_key, [rec.model_dump() for rec in out], ttl_seconds=self._market_day_ttl(is_hist))
             return out
         except Exception as exc:
             logger.warning("Holder count fetch failed for %s: %s", code, exc)
             warnings.append("股东户数数据暂时不可用")
             return []
 
-    def _fetch_lockups(self, code: str, cutoff: str, warnings: list[str]) -> list[LockupRecord]:
-        cache_key = f"extras_lockups_v1:{code}:{cutoff}"
+    def _fetch_lockups(
+        self,
+        code: str,
+        cutoff: str,
+        is_hist: bool,
+        warnings: list[str],
+    ) -> list[LockupRecord]:
+        cache_key = f"extras_lockups_v1:{code}:{cutoff if is_hist else 'latest'}"
         cached = self.cache.get(cache_key)
         if cached is not None:
             return [LockupRecord(**item) for item in cached]
@@ -882,15 +894,21 @@ class AShareDataClient:
                     )
                 )
             out = sorted(records, key=lambda x: x.free_date)
-            self.cache.set(cache_key, [rec.model_dump() for rec in out], ttl_seconds=3600 * 24)
+            self.cache.set(cache_key, [rec.model_dump() for rec in out], ttl_seconds=self._market_day_ttl(is_hist))
             return out
         except Exception as exc:
             logger.warning("Lockup fetch failed for %s: %s", code, exc)
             warnings.append("限售解禁数据暂时不可用")
             return []
 
-    def _fetch_dragon_tiger(self, code: str, cutoff: str, warnings: list[str]) -> list[DragonTigerRecord]:
-        cache_key = f"extras_lhb_v1:{code}:{cutoff}"
+    def _fetch_dragon_tiger(
+        self,
+        code: str,
+        cutoff: str,
+        is_hist: bool,
+        warnings: list[str],
+    ) -> list[DragonTigerRecord]:
+        cache_key = f"extras_lhb_v1:{code}:{cutoff if is_hist else 'latest'}"
         cached = self.cache.get(cache_key)
         if cached is not None:
             return [DragonTigerRecord(**item) for item in cached]
@@ -927,7 +945,7 @@ class AShareDataClient:
                     )
                 )
             out = records[:5]
-            self.cache.set(cache_key, [rec.model_dump() for rec in out], ttl_seconds=3600 * 24)
+            self.cache.set(cache_key, [rec.model_dump() for rec in out], ttl_seconds=self._market_day_ttl(is_hist))
             return out
         except Exception as exc:
             logger.warning("Dragon-tiger fetch failed for %s: %s", code, exc)
@@ -941,7 +959,7 @@ class AShareDataClient:
         is_hist: bool,
         warnings: list[str],
     ) -> tuple[float | None, float | None]:
-        cache_key = f"extras_fflow_v1:{code}:{cutoff}"
+        cache_key = f"extras_fflow_v1:{code}:{cutoff if is_hist else 'latest'}"
         cached = self.cache.get(cache_key)
         if cached is not None:
             return cached.get("ff_5d"), cached.get("ff_today")
@@ -1951,7 +1969,7 @@ class AShareDataClient:
                 )
                 raw_rows = (j.get("result") or {}).get("data") or []
                 if raw_rows:
-                    self.cache.set(cache_key, raw_rows, ttl_seconds=3600 * 12)
+                    self.cache.set(cache_key, raw_rows, ttl_seconds=3600 * 24)
             except Exception as exc:
                 logger.warning("Lite financial fetch failed for %s: %s", code, exc)
                 raw_rows = []

@@ -776,3 +776,101 @@ class WatchlistScanResponse(BaseModel):
     disclaimer: str = (
         "批量扫描复用单票筹码风控与 PIT 财报红旗引擎，仅客观汇总结构、止损阻力、仓位上限与警报事实，不构成投资建议。"
     )
+
+
+# ---------------------------------------------------------------------------
+# Batch 9: Watchlist Persistence, After-Close Pre-Warm Scheduler & Daily Diff
+# ---------------------------------------------------------------------------
+
+
+class WatchlistConfigUpdate(BaseModel):
+    codes: list[str] = Field(default_factory=list)
+    schedule_enabled: bool | None = None
+    schedule_time: str | None = None
+
+
+class WatchlistSchedulerStatus(BaseModel):
+    enabled: bool = True
+    schedule_time: str = "15:20"
+    is_running: bool = False
+    started_at: str | None = None
+    last_run_at: str | None = None
+    last_run_as_of_date: str | None = None
+    last_run_source: str | None = None
+    last_run_status: Literal["idle", "running", "ok", "partial", "failed"] = "idle"
+    last_run_duration_sec: float | None = None
+    last_run_scanned: int = 0
+    last_run_failed: int = 0
+    last_error: str | None = None
+    next_run_at: str | None = None
+
+
+class WatchlistConfigResponse(BaseModel):
+    codes: list[str] = Field(default_factory=list)
+    schedule_enabled: bool = True
+    schedule_time: str = "15:20"
+    updated_at: str | None = None
+    latest_snapshot_date: str | None = None
+    scheduler: WatchlistSchedulerStatus = Field(default_factory=WatchlistSchedulerStatus)
+
+
+class WatchlistSnapshotSummary(BaseModel):
+    as_of_date: str
+    codes_count: int = 0
+    scanned_count: int = 0
+    failed_count: int = 0
+    market_weather_regime: str = ""
+    market_weather_label: str = ""
+    source: str = "scheduled"
+    created_at: str = ""
+
+
+class WatchlistDiffItem(BaseModel):
+    code: str
+    name: str
+    asset_type: Literal["stock", "etf"] = "stock"
+    prev_light: Literal["red", "yellow", "green"] | None = None
+    curr_light: Literal["red", "yellow", "green"] | None = None
+    light_change: Literal["worsened", "improved", "unchanged"] = "unchanged"
+    new_warnings: list[WatchlistWarningBrief] = Field(default_factory=list)
+    cleared_warnings: list[WatchlistWarningBrief] = Field(default_factory=list)
+    prev_price: float | None = None
+    curr_price: float | None = None
+    prev_stop_price: float | None = None
+    breached_prev_stop: bool = False
+    prev_fin_red_flag_count: int | None = None
+    curr_fin_red_flag_count: int | None = None
+    fin_red_flag_increased: bool = False
+
+
+class WatchlistDailyDiff(BaseModel):
+    has_previous: bool = False
+    curr_as_of_date: str
+    prev_as_of_date: str | None = None
+    compared_count: int = 0
+    market_regime_changed: bool = False
+    prev_market_regime_label: str = ""
+    curr_market_regime_label: str = ""
+    worsened_count: int = 0
+    improved_count: int = 0
+    new_red_warning_count: int = 0
+    new_yellow_warning_count: int = 0
+    breached_prev_stop_count: int = 0
+    changes: list[WatchlistDiffItem] = Field(default_factory=list)
+    summary_lines: list[str] = Field(default_factory=list)
+
+
+class WatchlistLatestSnapshotResponse(BaseModel):
+    has_snapshot: bool = False
+    snapshot: WatchlistScanResponse | None = None
+    snapshot_source: str | None = None
+    snapshot_created_at: str | None = None
+    previous_as_of_date: str | None = None
+    diff: WatchlistDailyDiff | None = None
+    scheduler: WatchlistSchedulerStatus = Field(default_factory=WatchlistSchedulerStatus)
+
+
+class WatchlistRunTriggerResponse(BaseModel):
+    triggered: bool
+    message: str
+    scheduler: WatchlistSchedulerStatus

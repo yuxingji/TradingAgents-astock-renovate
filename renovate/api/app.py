@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import logging
 from pathlib import Path
 from typing import Literal
@@ -16,8 +17,10 @@ from renovate.analytics.code_risk import compute_code_risk
 from renovate.analytics.market_weather import build_market_weather
 from renovate.analytics.portfolio_risk import build_portfolio_risk, is_etf_code
 from renovate.analytics.radar import build_fund_flow_radar, build_speculative_radar
+from renovate.analytics.scheduler import WatchlistScheduler
 from renovate.analytics.substitutes import build_substitutes
 from renovate.analytics.valuation import build_valuation_analysis
+from renovate.analytics.watchlist_diff import compute_watchlist_diff
 from renovate.analytics.watchlist_scan import build_watchlist_scan
 from renovate.config import AppConfig
 from renovate.data.client import AShareDataClient, is_historical_date, parse_as_of_date
@@ -34,9 +37,16 @@ from renovate.data.models import (
     SpeculativeRadarResponse,
     SubstitutesResponse,
     ValuationAnalysisResponse,
+    WatchlistConfigResponse,
+    WatchlistConfigUpdate,
+    WatchlistLatestSnapshotResponse,
+    WatchlistRunTriggerResponse,
     WatchlistScanResponse,
+    WatchlistSchedulerStatus,
+    WatchlistSnapshotSummary,
 )
 from renovate.storage.journal import PaperTradeJournal
+from renovate.storage.watchlist_store import WatchlistStore
 
 logger = logging.getLogger(__name__)
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -88,15 +98,30 @@ def create_app(
     config: AppConfig | None = None,
     data_client: AShareDataClient | None = None,
     journal: PaperTradeJournal | None = None,
+    watchlist_store: WatchlistStore | None = None,
 ) -> FastAPI:
     cfg = config or AppConfig.from_env()
     client = data_client or AShareDataClient(cfg)
     trade_journal = journal or PaperTradeJournal(cfg.journal_db_path)
+    wl_store = watchlist_store or WatchlistStore(cfg.watchlist_db_path)
+    wl_scheduler = WatchlistScheduler(client=client, store=wl_store)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if cfg.enable_scheduler:
+            wl_scheduler.start()
+        try:
+            yield
+        finally:
+            wl_scheduler.stop()
 
     app = FastAPI(
         title="TradingAgents-astock Renovate · 大A筹码分析预警助手",
         version=__version__,
+        lifespan=lifespan,
     )
+    app.state.watchlist_store = wl_store
+    app.state.watchlist_scheduler = wl_scheduler
     # Intentionally NO wildcard CORS middleware: the frontend is served same-origin
     # by FastAPI, preventing untrusted browser tabs from querying localhost APIs
     # or mutating the local paper-trade journal.
@@ -314,16 +339,105 @@ def create_app(
         as_of_date: str | None = None,
     ) -> WatchlistScanResponse:
         try:
-            return build_watchlist_scan(
+            resp = build_watchlist_scan(
                 client=client,
                 raw_codes=codes,
                 as_of_date=as_of_date,
             )
+            if not resp.is_historical and not resp.upstream_failed and resp.failed_count == 0:
+                saved_cfg = wl_store.get_config()
+                if saved_cfg.codes and set(saved_cfg.codes) == set(resp.codes):
+                    wl_store.save_snapshot(resp, source="manual_scan")
+            return resp
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
             logger.exception("Watchlist scan failed for %s", codes)
             raise HTTPException(status_code=502, detail=f"自选股批量扫描失败：{exc}") from exc
+
+    @app.get("/api/watchlist", response_model=WatchlistConfigResponse)
+    def get_watchlist_config() -> WatchlistConfigResponse:
+        rec = wl_store.get_config()
+        latest = wl_store.get_latest_snapshot()
+        return WatchlistConfigResponse(
+            codes=rec.codes,
+            schedule_enabled=rec.schedule_enabled,
+            schedule_time=rec.schedule_time,
+            updated_at=rec.updated_at,
+            latest_snapshot_date=latest.as_of_date if latest is not None else None,
+            scheduler=wl_scheduler.get_status(),
+        )
+
+    @app.put("/api/watchlist", response_model=WatchlistConfigResponse)
+    def update_watchlist_config(req: WatchlistConfigUpdate) -> WatchlistConfigResponse:
+        try:
+            rec = wl_store.save_config(
+                codes=req.codes,
+                schedule_enabled=req.schedule_enabled,
+                schedule_time=req.schedule_time,
+            )
+            latest = wl_store.get_latest_snapshot()
+            return WatchlistConfigResponse(
+                codes=rec.codes,
+                schedule_enabled=rec.schedule_enabled,
+                schedule_time=rec.schedule_time,
+                updated_at=rec.updated_at,
+                latest_snapshot_date=latest.as_of_date if latest is not None else None,
+                scheduler=wl_scheduler.get_status(),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/watchlist/snapshots", response_model=list[WatchlistSnapshotSummary])
+    def list_watchlist_snapshots(limit: int = Query(default=15, ge=1, le=90)) -> list[WatchlistSnapshotSummary]:
+        return wl_store.list_snapshots(limit=limit)
+
+    @app.get("/api/watchlist/snapshots/latest", response_model=WatchlistLatestSnapshotResponse)
+    def get_latest_watchlist_snapshot() -> WatchlistLatestSnapshotResponse:
+        latest = wl_store.get_latest_snapshot()
+        status = wl_scheduler.get_status()
+        if latest is None:
+            return WatchlistLatestSnapshotResponse(has_snapshot=False, scheduler=status)
+        prev = wl_store.get_previous_snapshot(latest.as_of_date)
+        diff = compute_watchlist_diff(latest.response, prev.response if prev is not None else None)
+        return WatchlistLatestSnapshotResponse(
+            has_snapshot=True,
+            snapshot=latest.response,
+            snapshot_source=latest.source,
+            snapshot_created_at=latest.created_at,
+            previous_as_of_date=prev.as_of_date if prev is not None else None,
+            diff=diff,
+            scheduler=status,
+        )
+
+    @app.get("/api/watchlist/snapshots/{as_of_date}", response_model=WatchlistLatestSnapshotResponse)
+    def get_watchlist_snapshot_by_date(as_of_date: str) -> WatchlistLatestSnapshotResponse:
+        snap = wl_store.get_snapshot(as_of_date)
+        if snap is None:
+            raise HTTPException(status_code=404, detail=f"未找到 {as_of_date} 的自选股扫描快照")
+        prev = wl_store.get_previous_snapshot(snap.as_of_date)
+        diff = compute_watchlist_diff(snap.response, prev.response if prev is not None else None)
+        return WatchlistLatestSnapshotResponse(
+            has_snapshot=True,
+            snapshot=snap.response,
+            snapshot_source=snap.source,
+            snapshot_created_at=snap.created_at,
+            previous_as_of_date=prev.as_of_date if prev is not None else None,
+            diff=diff,
+            scheduler=wl_scheduler.get_status(),
+        )
+
+    @app.post("/api/watchlist/schedule/run-now", response_model=WatchlistRunTriggerResponse)
+    def run_watchlist_prewarm_now() -> WatchlistRunTriggerResponse:
+        try:
+            triggered, msg, status = wl_scheduler.trigger_now(source="manual_trigger")
+            return WatchlistRunTriggerResponse(triggered=triggered, message=msg, scheduler=status)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/watchlist/schedule/status", response_model=WatchlistSchedulerStatus)
+    def get_watchlist_schedule_status() -> WatchlistSchedulerStatus:
+        return wl_scheduler.get_status()
 
     @app.get("/api/analyze", response_model=AnalysisResponse)
     def analyze(
