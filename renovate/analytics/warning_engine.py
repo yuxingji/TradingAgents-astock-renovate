@@ -90,13 +90,33 @@ def _is_etf_code(code: str) -> bool:
     return c.isdigit() and len(c) == 6 and c.startswith(("51", "56", "58", "15", "16"))
 
 
-def _board_meta(code: str) -> tuple[str, Literal["10cm", "20cm", "30cm"], int]:
+def _detect_etf_limit_pct(code: str, df: pd.DataFrame | None = None) -> tuple[Literal["10cm", "20cm"], int]:
+    """Detect whether an A-share ETF has ±20% or ±10% daily price limits.
+
+    - `588xxx` (STAR Market ETFs) are always ±20%.
+    - ChiNext/dual-board ETFs on SZ (`159xxx`, e.g. `159915`, `159949`) also carry ±20% limits:
+      detect empirically whenever any trailing historical bar exhibits `10.5% < |pct_chg| <= 20.5%`.
+    """
+    c = str(code or "").strip()
+    if c.startswith("588"):
+        return "20cm", 20
+    if df is not None and len(df) >= 2:
+        tail = df.tail(750)
+        closes = tail["close"].astype(float)
+        prev_c = closes.shift(1)
+        valid = (prev_c > 0) & (closes > 0)
+        abs_pct = ((closes - prev_c).abs() / prev_c * 100.0)[valid]
+        if ((abs_pct > 10.5) & (abs_pct <= 20.5)).any():
+            return "20cm", 20
+    return "10cm", 10
+
+
+def _board_meta(code: str, df: pd.DataFrame | None = None) -> tuple[str, Literal["10cm", "20cm", "30cm"], int]:
     """Return (board_name, board_group, daily_limit_pct_int) for an A-share stock or ETF code."""
     c = str(code or "").strip()
     if _is_etf_code(c):
-        if c.startswith("588"):
-            return "行业ETF", "20cm", 20
-        return "行业ETF", "10cm", 10
+        b_group, b_limit = _detect_etf_limit_pct(c, df)
+        return "ETF", b_group, b_limit
     if c.startswith(("688", "689")):
         return "科创板", "20cm", 20
     if c.startswith(("300", "301")):
@@ -114,6 +134,8 @@ def _compute_etf_own_slippage(df: pd.DataFrame, b_limit: int) -> tuple[float, fl
     - `p95` / `avg`: 95th percentile & mean of down-opening overnight gaps `(prev_close - open) / prev_close`
       across trailing 750 bars (realistic overnight stop slippage for liquid market-maker ETFs).
     - `worst`: ETF's own historical maximum single-day close-to-close drop magnitude over trailing 750 bars.
+    - Filters ONLY corrupt/unadjusted outliers `> 20.5%` (never clips at `10.5%`, so ±20% ChiNext/STAR ETFs
+      like `159915` keep their real >10.5% drop days).
     """
     if df is None or len(df) < 10:
         return 0.50, 0.20, float(b_limit)
@@ -125,10 +147,10 @@ def _compute_etf_own_slippage(df: pd.DataFrame, b_limit: int) -> tuple[float, fl
 
     valid = (prev_c > 0) & (opens > 0) & (closes > 0)
     gap_down = ((prev_c - opens) / prev_c * 100.0)[valid]
-    gap_down = gap_down[(gap_down > 0.0) & (gap_down <= b_limit + 0.5)]
+    gap_down = gap_down[(gap_down > 0.0) & (gap_down <= 20.5)]
 
     day_drop = ((prev_c - closes) / prev_c * 100.0)[valid]
-    day_drop = day_drop[(day_drop > 0.0) & (day_drop <= b_limit + 0.5)]
+    day_drop = day_drop[(day_drop > 0.0) & (day_drop <= 20.5)]
 
     if len(gap_down) >= 15:
         p95_val = round(float(np.percentile(gap_down.to_numpy(dtype=np.float64), 95)), 2)
@@ -954,7 +976,7 @@ def evaluate_risk_dashboard(
     # Position sizing plan: min(market_regime_cap, 1% risk budget / effective_risk_dist)
     # Stocks use p95 stop slippage from CSI300 hfq backtest; ETFs use the ETF's own historical
     # overnight gap-down P95 & single-day max drop (never individual-stock limit-down stats).
-    b_name, b_group, b_limit = _board_meta(code)
+    b_name, b_group, b_limit = _board_meta(code, df=df)
     is_etf = _is_etf_code(code)
     if is_etf:
         emp_p95_slip, emp_avg_slip, emp_worst_slip = _compute_etf_own_slippage(df, b_limit)

@@ -105,8 +105,8 @@ def asset_board_info(code: str, name: str = "", asset_type: Literal["stock", "et
     c = str(code or "").strip()
     if asset_type == "etf":
         if c.startswith("588") or "科创" in name or "创业板" in name:
-            return "行业ETF", 20
-        return "行业ETF", 10
+            return "ETF", 20
+        return "ETF", 10
     if c.startswith(("688", "689")):
         return "科创板", 20
     if c.startswith(("300", "301")):

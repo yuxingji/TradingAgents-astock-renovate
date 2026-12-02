@@ -31,7 +31,7 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
-from renovate.analytics.cyq import compute_multi_timeframe_cyq
+from renovate.analytics.code_risk import compute_code_risk
 from renovate.analytics.market_weather import build_market_weather
 from renovate.analytics.radar import is_st_stock
 from renovate.analytics.substitutes import (
@@ -39,7 +39,6 @@ from renovate.analytics.substitutes import (
     asset_board_info,
     lot_rules_for_code,
 )
-from renovate.analytics.warning_engine import evaluate_risk_dashboard
 from renovate.data.client import (
     AShareDataClient,
     is_historical_date,
@@ -52,7 +51,6 @@ from renovate.data.models import (
     PortfolioCorrMatrix,
     PortfolioRiskItem,
     PortfolioRiskResponse,
-    StockExtras,
 )
 
 logger = logging.getLogger(__name__)
@@ -334,7 +332,7 @@ def build_portfolio_risk(
 
     cache_obj = getattr(client, "cache", None)
     sorted_key = ",".join(sorted(codes))
-    cache_key = f"portfolio_risk_v1:{sorted_key}:{cutoff if hist else 'latest'}"
+    cache_key = f"portfolio_risk_v2:{sorted_key}:{cutoff if hist else 'latest'}"
     if cache_obj is not None:
         cached = cache_obj.get(cache_key)
         if cached is not None:
@@ -390,51 +388,25 @@ def build_portfolio_risk(
                 logger.info("Industry board fetch failed for %s: %s", code, exc)
 
         try:
-            df_qfq, est_turn = client.fetch_daily_kline(code=code, as_of_date=cutoff, years=3, adjust="qfq")
-            if df_qfq is None or df_qfq.empty or len(df_qfq) < 20:
-                reason = f"截至 {cutoff} 前复权历史 K 线不足（需至少 20 个交易日）"
-                return (
-                    PortfolioRiskItem(
-                        code=code,
-                        name=name,
-                        asset_type=a_type,
-                        board_name=b_name,
-                        board_limit_pct=b_lim,
-                        min_lot_shares=min_lot,
-                        lot_step_shares=step_lot,
-                        industry_name=industry_name,
-                        gap_limit_down_loss_pct=gap_loss,
-                        data_ok=False,
-                        error_reason=reason,
-                    ),
-                    None,
-                )
-
-            df_hfq: pd.DataFrame | None = None
-            try:
-                df_hfq, _ = client.fetch_daily_kline(code=code, as_of_date=cutoff, years=2, adjust="hfq")
-            except Exception as hfq_exc:
-                logger.warning("HFQ kline fetch failed for %s: %s", code, hfq_exc)
+            res = compute_code_risk(
+                client=client,
+                code=code,
+                cutoff=cutoff,
+                weather=weather,
+                include_dragon_tiger=False,
+                min_bars=10,
+            )
+            df_qfq = res.df_qfq
+            df_hfq = res.df_hfq
+            risk = res.risk
 
             price = round(float(df_qfq.iloc[-1]["close"]), 3 if a_type == "etf" else 2)
-            qfq_last = str(df_qfq.iloc[-1]["date"])[:10]
-            hfq_last = str(df_hfq.iloc[-1]["date"])[:10] if (df_hfq is not None and not df_hfq.empty) else ""
-            pat_df = df_hfq if (df_hfq is not None and qfq_last == hfq_last) else None
-            pat_unavail = None if pat_df is not None else "后复权数据不可用，本次不做形态判定"
-
-            cyq_map = compute_multi_timeframe_cyq(df_qfq, turnover_estimated=est_turn)
-            risk = evaluate_risk_dashboard(
-                df=df_qfq,
-                market_weather=weather,
-                cyq_map=cyq_map,
-                extras=StockExtras(),
-                code=code,
-                pattern_df=pat_df,
-                pattern_df_unavailable_reason=pat_unavail,
-            )
-
             rr = risk.risk_reward
             ps = risk.position_sizing
+            if ps is not None:
+                b_name = ps.board_name
+                b_lim = ps.board_limit_pct
+                gap_loss = _gap_limit_down_pct(code, name, a_type, b_lim, cutoff)
             stop_px = rr.stop_price if rr is not None else risk.invalidation_price
             down_pct = rr.downside_pct if rr is not None else None
             eff_dist = ps.effective_risk_dist_pct if ps is not None else down_pct
@@ -541,8 +513,8 @@ def build_portfolio_risk(
         warnings=warnings,
     )
 
-    # Cache ONLY when upstream did not fail and at least one holding succeeded
-    if cache_obj is not None and not upstream_failed and len(failed_items) < len(codes):
+    # Cache ONLY when upstream did not fail and ALL holdings succeeded (never cache partial failures)
+    if cache_obj is not None and not upstream_failed and len(failed_items) == 0 and len(items) > 0:
         ttl = _compute_cache_ttl(hist)
         cache_obj.set(cache_key, resp.model_dump(), ttl_seconds=ttl)
 

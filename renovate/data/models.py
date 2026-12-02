@@ -721,8 +721,14 @@ class PortfolioRiskResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Batch 8: Watchlist Batch Scan (Up to 30 A-share Stocks / ETFs)
+# Batch 8 / 8.5: Watchlist Batch Scan (Up to 30 A-share Stocks / ETFs)
 # ---------------------------------------------------------------------------
+
+
+class WatchlistWarningBrief(BaseModel):
+    code: str
+    severity: Literal["red", "yellow"]
+    title: str
 
 
 class WatchlistScanItem(BaseModel):
@@ -738,12 +744,19 @@ class WatchlistScanItem(BaseModel):
     target_1: float | None = None
     dist_to_stop_pct: float | None = None
     dist_to_target_pct: float | None = None
+    effective_risk_dist_pct: float | None = None
     risk_reward_ratio: float | None = None
     max_position_pct: float | None = None
     binding_constraint: Literal["acute_crash", "market_regime", "risk_budget"] | None = None
+    min_lot_shares: int = 100
+    lot_step_shares: int = 100
     hard_warning_codes: list[str] = Field(default_factory=list)
+    hard_warnings: list[WatchlistWarningBrief] = Field(default_factory=list)
     historical_pattern_hit: str | None = None
+    historical_pattern_label: str | None = None
+    historical_pattern_oos_confirmed: bool | None = None
     fin_red_flag_count: int | None = None
+    extras_partial: bool = False
     data_ok: bool = True
     error_reason: str | None = None
 

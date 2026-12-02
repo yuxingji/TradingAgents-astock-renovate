@@ -233,3 +233,31 @@ def test_journal_settlement_never_hits_stop_and_same_day_entry(tmp_path: Path):
     assert s.max_high_since_entry == 112.0
     assert s.mae_pct == -5.0
     assert s.mfe_pct == 12.0
+
+
+def test_journal_min_low_max_high_converted_back_to_entry_price_basis_after_split(tmp_path: Path):
+    """After a 2-for-1 ex-split (qfq halves historical prices), min_low/max_high must match entry_price/stop_price scale."""
+    journal = PaperTradeJournal(tmp_path / "j_split.sqlite3")
+    entry = journal.add_trade(
+        PaperTradeCreate(
+            code="300308",
+            name="中际旭创",
+            entry_date="2026-11-10",
+            entry_price=100.0,
+            stop_price=90.0,
+        )
+    )
+    # Forward-adjusted (qfq) series after 2-for-1 split: entry bar close=50.0 -> adj_scale = 0.5
+    df_qfq = pd.DataFrame(
+        [
+            {"date": "2026-11-10", "open": 50.0, "high": 50.5, "low": 49.5, "close": 50.0},
+            {"date": "2026-11-11", "open": 49.0, "high": 58.0, "low": 44.0, "close": 55.0},  # qfq low 44.0 == entry-basis 88.0 (< 90.0 stop!)
+        ]
+    )
+    s = journal.settle_entry(entry, df_qfq)
+    assert s.min_low_since_entry == 88.0  # Directly comparable with stop_price=90.0
+    assert s.max_high_since_entry == 116.0
+    assert s.mae_pct == -12.0
+    assert s.mfe_pct == 16.0
+    assert s.stop_hit_date == "2026-11-11"
+    assert s.exit_if_stopped_pct == -10.0

@@ -237,15 +237,19 @@ class PaperTradeJournal:
             low_col = after["low"].astype(float) if "low" in after.columns else after["close"].astype(float)
             high_col = after["high"].astype(float) if "high" in after.columns else after["close"].astype(float)
             open_col = after["open"].astype(float) if "open" in after.columns else after["close"].astype(float)
-            min_low_raw = float(low_col.min())
-            max_high_raw = float(high_col.max())
-            min_low = round(min_low_raw, 3 if min_low_raw < 10 else 2)
-            max_high = round(max_high_raw, 3 if max_high_raw < 10 else 2)
-            mae_pct = round((min_low_raw / base_price - 1.0) * 100.0, 2)
-            mfe_pct = round((max_high_raw / base_price - 1.0) * 100.0, 2)
+            adj_scale = base_price / float(entry.entry_price)
+            min_low_qfq = float(low_col.min())
+            max_high_qfq = float(high_col.max())
+            # Convert qfq extrema back to raw entry-price scale so they remain directly
+            # comparable with `entry_price` and `stop_price` even after ex-dividend/splits.
+            min_low_entry = min_low_qfq / adj_scale
+            max_high_entry = max_high_qfq / adj_scale
+            min_low = round(min_low_entry, 3 if min_low_entry < 10 else 2)
+            max_high = round(max_high_entry, 3 if max_high_entry < 10 else 2)
+            mae_pct = round((min_low_qfq / base_price - 1.0) * 100.0, 2)
+            mfe_pct = round((max_high_qfq / base_price - 1.0) * 100.0, 2)
 
             if entry.stop_price is not None and entry.stop_price > 0:
-                adj_scale = base_price / float(entry.entry_price)
                 eff_stop = float(entry.stop_price) * adj_scale
                 for idx, bar in after.iterrows():
                     bar_open = float(open_col.iloc[idx])

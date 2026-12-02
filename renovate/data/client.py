@@ -128,6 +128,8 @@ class AShareDataClient:
         self._em_last_call = 0.0
         # 5-minute negative cooldown when Eastmoney push2his drops connections
         self._em_kline_cooldown_until = 0.0
+        # 5-minute negative cooldown when Eastmoney push2his fund-flow drops connections
+        self._em_fflow_cooldown_until = 0.0
         # 5-minute negative cooldown when Eastmoney push2 clist returns 5xx / drops connections
         self._push2_clist_cooldown_until = 0.0
         self.last_push2_clist_error: str | None = None
@@ -732,22 +734,56 @@ class AShareDataClient:
     # Extras: Holder Count, Lockup Expiry, Dragon-Tiger Board, Fund Flow
     # ------------------------------------------------------------------
 
-    def fetch_stock_extras(self, code: str, as_of_date: str | None = None) -> StockExtras:
-        """Fetch A-share chip-adjacent risk data (holders, lockups, dragon-tiger, fund flow)."""
+    @staticmethod
+    def _is_etf_code(code: str) -> bool:
+        c = str(code or "").strip()
+        return c.isdigit() and len(c) == 6 and c.startswith(("51", "56", "58", "15", "16"))
+
+    @staticmethod
+    def _market_day_ttl(is_hist: bool) -> int:
+        if is_hist:
+            return 3600 * 24
+        now = datetime.now(MARKET_TZ)
+        wd = now.weekday()
+        hhmm = now.hour * 100 + now.minute
+        if wd < 5 and 915 <= hhmm < 1505:
+            return 600
+        target = now.replace(hour=9, minute=15, second=0, microsecond=0)
+        if not (wd < 5 and hhmm < 915):
+            target = target + timedelta(days=1)
+            while target.weekday() >= 5:
+                target = target + timedelta(days=1)
+        return max(600, min(int((target - now).total_seconds()), 3600 * 24))
+
+    def fetch_stock_extras(
+        self,
+        code: str,
+        as_of_date: str | None = None,
+        include_dragon_tiger: bool = True,
+    ) -> StockExtras:
+        """Fetch A-share chip-adjacent risk data (holders, lockups, dragon-tiger, fund flow).
+
+        Each sub-source is cached daily per `(code, cutoff)` ONLY on successful retrieval so
+        transient upstream failures (e.g. `push2his` fund-flow outage) never poison the daily
+        cache and always surface honestly in `data_warnings` (`extras_partial=True`).
+        ETFs skip stock-only corporate disclosures (holders/lockups/LHB).
+        """
         cutoff = parse_as_of_date(as_of_date)
         hist = is_historical_date(cutoff)
-        cache_key = f"extras:{code}:{cutoff}"
-        cached = self.cache.get(cache_key)
-        if cached is not None:
-            return StockExtras(**cached)
-
         warnings: list[str] = []
-        holders = self._fetch_holder_count(code, cutoff, warnings)
-        lockups = self._fetch_lockups(code, cutoff, warnings)
-        dragon_tiger = self._fetch_dragon_tiger(code, cutoff, warnings)
+
+        if self._is_etf_code(code):
+            holders: list[HolderRecord] = []
+            lockups: list[LockupRecord] = []
+            dragon_tiger: list[DragonTigerRecord] = []
+        else:
+            holders = self._fetch_holder_count(code, cutoff, warnings)
+            lockups = self._fetch_lockups(code, cutoff, warnings)
+            dragon_tiger = self._fetch_dragon_tiger(code, cutoff, warnings) if include_dragon_tiger else []
+
         ff_5d, ff_today = self._fetch_fund_flow(code, cutoff, hist, warnings)
 
-        extras = StockExtras(
+        return StockExtras(
             holders=holders,
             lockups=lockups,
             dragon_tiger=dragon_tiger,
@@ -755,10 +791,12 @@ class AShareDataClient:
             fund_flow_today_net_wan=ff_today,
             data_warnings=warnings,
         )
-        self.cache.set(cache_key, extras.model_dump(), ttl_seconds=3600)
-        return extras
 
     def _fetch_holder_count(self, code: str, cutoff: str, warnings: list[str]) -> list[HolderRecord]:
+        cache_key = f"extras_holders_v1:{code}:{cutoff}"
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return [HolderRecord(**item) for item in cached]
         try:
             resp = self._em_get(
                 _EM_DATACENTER_URL,
@@ -793,13 +831,19 @@ class AShareDataClient:
                         change_pct=round(float(ratio), 2) if ratio is not None else None,
                     )
                 )
-            return records[:6]
+            out = records[:6]
+            self.cache.set(cache_key, [rec.model_dump() for rec in out], ttl_seconds=3600 * 24)
+            return out
         except Exception as exc:
             logger.warning("Holder count fetch failed for %s: %s", code, exc)
             warnings.append("股东户数数据暂时不可用")
             return []
 
     def _fetch_lockups(self, code: str, cutoff: str, warnings: list[str]) -> list[LockupRecord]:
+        cache_key = f"extras_lockups_v1:{code}:{cutoff}"
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return [LockupRecord(**item) for item in cached]
         try:
             resp = self._em_get(
                 _EM_DATACENTER_URL,
@@ -837,13 +881,19 @@ class AShareDataClient:
                         share_type=str(r.get("FREE_SHARES_TYPE") or ""),
                     )
                 )
-            return sorted(records, key=lambda x: x.free_date)
+            out = sorted(records, key=lambda x: x.free_date)
+            self.cache.set(cache_key, [rec.model_dump() for rec in out], ttl_seconds=3600 * 24)
+            return out
         except Exception as exc:
             logger.warning("Lockup fetch failed for %s: %s", code, exc)
             warnings.append("限售解禁数据暂时不可用")
             return []
 
     def _fetch_dragon_tiger(self, code: str, cutoff: str, warnings: list[str]) -> list[DragonTigerRecord]:
+        cache_key = f"extras_lhb_v1:{code}:{cutoff}"
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return [DragonTigerRecord(**item) for item in cached]
         try:
             resp = self._em_get(
                 _EM_DATACENTER_URL,
@@ -876,7 +926,9 @@ class AShareDataClient:
                         sell_wan=round(self._safe_float(r.get("BILLBOARD_SELL_AMT")) / 1e4, 1),
                     )
                 )
-            return records[:5]
+            out = records[:5]
+            self.cache.set(cache_key, [rec.model_dump() for rec in out], ttl_seconds=3600 * 24)
+            return out
         except Exception as exc:
             logger.warning("Dragon-tiger fetch failed for %s: %s", code, exc)
             warnings.append("龙虎榜数据暂时不可用")
@@ -889,6 +941,13 @@ class AShareDataClient:
         is_hist: bool,
         warnings: list[str],
     ) -> tuple[float | None, float | None]:
+        cache_key = f"extras_fflow_v1:{code}:{cutoff}"
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return cached.get("ff_5d"), cached.get("ff_today")
+        if time.time() < self._em_fflow_cooldown_until:
+            warnings.append("主力资金流数据暂时不可用")
+            return None, None
         try:
             resp = self._em_get(
                 "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get",
@@ -912,13 +971,16 @@ class AShareDataClient:
                 if d <= cutoff:
                     filtered.append((d, self._safe_float(parts[1]) / 1e4))  # 万元
             if not filtered:
+                self.cache.set(cache_key, {"ff_5d": None, "ff_today": None}, ttl_seconds=self._market_day_ttl(is_hist))
                 return None, None
             last_5 = filtered[-5:]
             net_5d = round(sum(v for _, v in last_5), 1)
             today_val = round(filtered[-1][1], 1) if (not is_hist or filtered[-1][0] == cutoff) else None
+            self.cache.set(cache_key, {"ff_5d": net_5d, "ff_today": today_val}, ttl_seconds=self._market_day_ttl(is_hist))
             return net_5d, today_val
         except Exception as exc:
-            logger.warning("Fund flow fetch failed for %s: %s", code, exc)
+            self._em_fflow_cooldown_until = time.time() + 300.0
+            logger.warning("Fund flow fetch failed for %s (cooling down 5m): %s", code, exc)
             warnings.append("主力资金流数据暂时不可用")
             return None, None
 

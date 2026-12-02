@@ -12,13 +12,12 @@ from fastapi.staticfiles import StaticFiles
 
 from renovate import __version__
 from renovate.ai.diagnosis import run_anti_sycophancy_diagnosis
-from renovate.analytics.cyq import compute_multi_timeframe_cyq
+from renovate.analytics.code_risk import compute_code_risk
 from renovate.analytics.market_weather import build_market_weather
-from renovate.analytics.portfolio_risk import build_portfolio_risk
+from renovate.analytics.portfolio_risk import build_portfolio_risk, is_etf_code
 from renovate.analytics.radar import build_fund_flow_radar, build_speculative_radar
 from renovate.analytics.substitutes import build_substitutes
 from renovate.analytics.valuation import build_valuation_analysis
-from renovate.analytics.warning_engine import evaluate_risk_dashboard
 from renovate.analytics.watchlist_scan import build_watchlist_scan
 from renovate.config import AppConfig
 from renovate.data.client import AShareDataClient, is_historical_date, parse_as_of_date
@@ -43,7 +42,7 @@ logger = logging.getLogger(__name__)
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
 
-def _build_weekly_kline(df, max_weeks: int = 265) -> list[dict]:
+def _build_weekly_kline(df, max_weeks: int = 265, price_decimals: int = 2) -> list[dict]:
     """Resample PIT-truncated daily OHLCV into ISO-week bars keyed by each week's last trading date."""
     if df is None or df.empty:
         return []
@@ -66,20 +65,20 @@ def _build_weekly_kline(df, max_weeks: int = 265) -> list[dict]:
         .reset_index(drop=True)
     )
     weekly["pct_chg"] = (weekly["close"].pct_change().fillna(0.0) * 100.0).round(2)
-    weekly["ma20"] = weekly["close"].rolling(20, min_periods=1).mean().round(2)
-    weekly["ma60"] = weekly["close"].rolling(60, min_periods=1).mean().round(2)
+    weekly["ma20"] = weekly["close"].rolling(20, min_periods=1).mean().round(price_decimals)
+    weekly["ma60"] = weekly["close"].rolling(60, min_periods=1).mean().round(price_decimals)
     return [
         {
             "date": str(r["date"])[:10],
-            "open": round(float(r["open"]), 2),
-            "close": round(float(r["close"]), 2),
-            "low": round(float(r["low"]), 2),
-            "high": round(float(r["high"]), 2),
+            "open": round(float(r["open"]), price_decimals),
+            "close": round(float(r["close"]), price_decimals),
+            "low": round(float(r["low"]), price_decimals),
+            "high": round(float(r["high"]), price_decimals),
             "volume": round(float(r["volume"]), 1),
             "pct_chg": round(float(r["pct_chg"]), 2),
             "turnover_pct": round(float(r["turnover_pct"]), 2),
-            "ma20": round(float(r["ma20"]), 2),
-            "ma60": round(float(r["ma60"]), 2),
+            "ma20": round(float(r["ma20"]), price_decimals),
+            "ma60": round(float(r["ma60"]), price_decimals),
         }
         for _, r in weekly.tail(max_weeks).iterrows()
     ]
@@ -112,95 +111,71 @@ def create_app(
         cutoff = parse_as_of_date(as_of_date)
         hist = is_historical_date(cutoff)
         code, resolved_name = client.resolve_ticker(ticker)
+        price_decimals = 3 if is_etf_code(code) else 2
 
-        df, turnover_estimated = client.fetch_daily_kline(code=code, as_of_date=cutoff, years=6)
-        if df.empty or len(df) < 10:
-            raise ValueError(f"未能获取到 {code} ({resolved_name}) 截至 {cutoff} 的足够历史 K 线数据。")
+        weather = build_market_weather(client, as_of_date=cutoff)
+        try:
+            res = compute_code_risk(
+                client=client,
+                code=code,
+                cutoff=cutoff,
+                weather=weather,
+                holding_status=holding_status,
+                user_cost=user_cost,
+                position_pct=position_pct,
+                include_dragon_tiger=True,
+                min_bars=10,
+            )
+        except ValueError as exc:
+            raise ValueError(f"未能获取到 {code} ({resolved_name}) 截至 {cutoff} 的足够历史 K 线数据。") from exc
+
+        df = res.df_qfq
+        actual_date = res.as_of_date
+        extras = res.extras
+        cyq_map = res.cyq_map
+        risk = res.risk
 
         quote = client.fetch_quote(code, as_of_date=cutoff)
         display_name = quote.name if quote.name and quote.name != code else resolved_name
 
         # If historical replay, align quote displayed price with cutoff bar close (no look-ahead)
         last_bar = df.iloc[-1]
-        actual_date = str(last_bar["date"])[:10]
         if hist or quote.price <= 0:
             quote = quote.model_copy(
                 update={
                     "name": display_name,
-                    "price": round(float(last_bar["close"]), 2),
-                    "open": round(float(last_bar["open"]), 2),
-                    "high": round(float(last_bar["high"]), 2),
-                    "low": round(float(last_bar["low"]), 2),
+                    "price": round(float(last_bar["close"]), price_decimals),
+                    "open": round(float(last_bar["open"]), price_decimals),
+                    "high": round(float(last_bar["high"]), price_decimals),
+                    "low": round(float(last_bar["low"]), price_decimals),
                     "change_pct": round(float(last_bar.get("pct_chg", 0.0)), 2),
                     "turnover_pct": round(float(last_bar.get("turnover_pct", 0.0)), 2),
                 }
             )
 
-        weather = build_market_weather(client, as_of_date=cutoff)
-        extras = client.fetch_stock_extras(code, as_of_date=cutoff)
-        cyq_map = compute_multi_timeframe_cyq(df, turnover_estimated=turnover_estimated)
-
-        # Fetch back-adjusted (hfq) K-line for live pattern detection so it matches
-        # the hfq backtest price basis (reuses the SQLite cache cleanly).
-        # NEVER fall back to qfq when hfq fetch fails or its latest date mismatches qfq.
-        pattern_df = None
-        pattern_unavailable_reason: str | None = None
-        try:
-            hfq_df, _ = client.fetch_daily_kline(code=code, as_of_date=cutoff, years=6, adjust="hfq")
-            if hfq_df is None or len(hfq_df) < 10:
-                pattern_unavailable_reason = "后复权数据不可用，本次不做形态判定"
-            else:
-                hfq_last_date = str(hfq_df.iloc[-1]["date"])[:10]
-                if hfq_last_date != actual_date:
-                    logger.warning(
-                        "hfq last date (%s) mismatches qfq last date (%s) for %s; skipping pattern detection",
-                        hfq_last_date,
-                        actual_date,
-                        code,
-                    )
-                    pattern_unavailable_reason = "后复权数据不可用，本次不做形态判定"
-                else:
-                    pattern_df = hfq_df
-        except Exception as exc:
-            logger.warning("Failed to fetch hfq kline for %s pattern check; skipping pattern detection: %s", code, exc)
-            pattern_unavailable_reason = "后复权数据不可用，本次不做形态判定"
-
-        risk = evaluate_risk_dashboard(
-            df=df,
-            market_weather=weather,
-            cyq_map=cyq_map,
-            extras=extras,
-            holding_status=holding_status,
-            user_cost=user_cost,
-            position_pct=position_pct,
-            code=code,
-            pattern_df=pattern_df,
-            pattern_df_unavailable_reason=pattern_unavailable_reason,
-        )
-
         # Prepare last 180 daily bars + up to 5 years (~265 weeks) of weekly bars (strictly PIT-safe)
         chart_df = df.copy()
-        chart_df["ma20"] = chart_df["close"].rolling(20, min_periods=1).mean().round(2)
-        chart_df["ma60"] = chart_df["close"].rolling(60, min_periods=1).mean().round(2)
-        chart_df["ma120"] = chart_df["close"].rolling(120, min_periods=1).mean().round(2)
+        chart_df["ma20"] = chart_df["close"].rolling(20, min_periods=1).mean().round(price_decimals)
+        chart_df["ma60"] = chart_df["close"].rolling(60, min_periods=1).mean().round(price_decimals)
+        chart_df["ma120"] = chart_df["close"].rolling(120, min_periods=1).mean().round(price_decimals)
         kline_rows = [
             {
                 "date": str(r["date"])[:10],
-                "open": round(float(r["open"]), 2),
-                "close": round(float(r["close"]), 2),
-                "low": round(float(r["low"]), 2),
-                "high": round(float(r["high"]), 2),
+                "open": round(float(r["open"]), price_decimals),
+                "close": round(float(r["close"]), price_decimals),
+                "low": round(float(r["low"]), price_decimals),
+                "high": round(float(r["high"]), price_decimals),
                 "volume": round(float(r["volume"]), 1),
                 "pct_chg": round(float(r.get("pct_chg", 0.0)), 2),
                 "turnover_pct": round(float(r.get("turnover_pct", 0.0)), 2),
-                "ma20": round(float(r["ma20"]), 2),
-                "ma60": round(float(r["ma60"]), 2),
-                "ma120": round(float(r["ma120"]), 2),
+                "ma20": round(float(r["ma20"]), price_decimals),
+                "ma60": round(float(r["ma60"]), price_decimals),
+                "ma120": round(float(r["ma120"]), price_decimals),
             }
             for _, r in chart_df.tail(180).iterrows()
         ]
 
-        kline_weekly_rows = _build_weekly_kline(df, max_weeks=265)
+        kline_weekly_rows = _build_weekly_kline(df, max_weeks=265, price_decimals=price_decimals)
 
         return AnalysisResponse(
             code=code,

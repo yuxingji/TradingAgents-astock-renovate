@@ -179,7 +179,7 @@ def test_api_portfolio_risk_supports_etf_isolates_failure_and_caches_order_invar
     etf = by_code["515880"]
     assert etf["data_ok"] is True
     assert etf["asset_type"] == "etf"
-    assert etf["board_name"] == "行业ETF"
+    assert etf["board_name"] == "ETF"
     assert etf["board_limit_pct"] == 10
     assert etf["gap_limit_down_loss_pct"] == 10.0
     assert etf["industry_name"] == "通信ETF"
@@ -212,17 +212,18 @@ def test_api_portfolio_risk_supports_etf_isolates_failure_and_caches_order_invar
     emoji_re = re.compile(r"[\U0001F000-\U0001FAFF\u2300-\u23FF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]")
     assert not emoji_re.search(raw)
 
-    # 2. Same code set in DIFFERENT order MUST hit cache (0 extra fetch_daily_kline calls!) and return reordered!
+    # 2. All-success code set in DIFFERENT order MUST hit cache (0 extra fetch_daily_kline calls!) and return reordered!
+    r_ok1 = tc.get("/api/portfolio-risk?codes=300308,300502,515880,600519")
+    assert r_ok1.status_code == 200
     calls_before = kline_calls["n"]
-    r2 = tc.get("/api/portfolio-risk?codes=600519,515880,300308,300502,000999")
+    r2 = tc.get("/api/portfolio-risk?codes=600519,515880,300308,300502")
     assert r2.status_code == 200
     assert kline_calls["n"] == calls_before
     b2 = r2.json()
-    assert b2["codes"] == ["600519", "515880", "300308", "300502", "000999"]
+    assert b2["codes"] == ["600519", "515880", "300308", "300502"]
     assert [it["code"] for it in b2["items"]] == b2["codes"]
     assert b2["corr_matrix"]["codes"] == b2["codes"]
     assert b2["corr_matrix"]["corr120"][0][0] == 1.0
-    assert b2["corr_matrix"]["corr120"][4][4] is None  # failed 000999 at index 4
 
     # 3. Historical replay includes survivorship-bias warning
     r_hist = tc.get("/api/portfolio-risk?codes=300308,600519&as_of_date=2026-09-15")
