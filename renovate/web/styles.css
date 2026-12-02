@@ -536,3 +536,21 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
 .jr-stats .num { text-align: right; }
 #journal-tbody td small { color: var(--faint); font-size: 10px; }
 #journal-tbody .tags { display: flex; gap: 4px; flex-wrap: wrap; }
+
+/* Watchlist scan */
+.wl-table td small { color: var(--faint); font-size: 10px; margin-left: 5px; }
+.wl-table td small.up { color: var(--up); }
+.wl-table td small.down { color: var(--down); }
+.wl-table .sev { margin: 0 6px 1px 0; vertical-align: middle; }
+.wl-table .bad { color: var(--risk); }
+.wl-table th[data-wsort] { cursor: pointer; user-select: none; }
+.wl-table th[data-wsort]:hover { color: var(--text-2); }
+.wl-table th.sorted { color: var(--text); }
+.wl-table th[data-dir="asc"]::after { content: " ↑"; }
+.wl-table th[data-dir="desc"]::after { content: " ↓"; }
+.wl-table .tags { max-width: 260px; }
+.tag-new { box-shadow: inset 0 0 0 1px currentColor; }
+.tag i { font-style: normal; margin-left: 3px; font-size: 9px; opacity: .85; }
+#wl-add-code { width: 220px; }
+#wl-star { margin-left: -4px; }
+.pane[data-pane="journal"] td small { color: var(--faint); font-size: 10px; margin-left: 5px; }

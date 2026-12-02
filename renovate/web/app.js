@@ -1359,9 +1359,11 @@ function renderAnalysis(data) {
 
 function renderWatchlist() {
   const current = state.analysis ? state.analysis.code : "";
-  $("watchlist").innerHTML = WATCHLIST.map(
-    ([code, name]) => `<button class="wl-item ${code === current ? "active" : ""}" data-ticker="${code}" title="${code}">${name}</button>`
-  ).join("");
+  $("watchlist").innerHTML = wl.list
+    .slice(0, 6)
+    .map(({ code, name }) => `<button class="wl-item ${code === current ? "active" : ""}" data-ticker="${code}" title="${code}">${esc(name || code)}</button>`)
+    .join("");
+  $("wl-star").classList.toggle("hidden", !current || wl.list.some((w) => w.code === current));
 }
 
 /* ---------------- API ---------------- */
@@ -1491,23 +1493,47 @@ const getPlan = (id) => {
   }
 };
 
+// Entry plan: stored by the server since Batch 8; localStorage only for trades logged before that.
+function journalPlan(r) {
+  if ([r.stop_price, r.cap_pct, r.risk_reward_ratio, r.stop_dist_pct].some(num)) {
+    return {
+      server: true,
+      stop: r.stop_price,
+      stopDistPct: r.stop_dist_pct,
+      target1: r.target_1,
+      rr: r.risk_reward_ratio,
+      capPct: r.cap_pct,
+      weightPct: r.weight_pct,
+      acute: !!r.acute_crash_day,
+      structure: r.structure_label,
+    };
+  }
+  const p = getPlan(r.id);
+  if (!p) return null;
+  return { ...p, weightPct: p.equity > 0 ? (r.amount_yuan / p.equity) * 100 : null };
+}
+
 // Objective rule checks against the system's own numbers at entry.
 function journalDiscipline(r) {
-  const plan = getPlan(r.id);
+  const plan = journalPlan(r);
   const v = [];
   if (r.overall_light === "red") v.push("红灯入场");
   if (plan) {
     if (plan.acute) v.push("急跌日入场");
-    if (plan.equity > 0 && num(plan.capPct)) {
-      const w = (r.amount_yuan / plan.equity) * 100;
-      if (w > plan.capPct + 0.05) v.push(`超仓位上限 ${w.toFixed(1)}%>${fx(plan.capPct, 1)}%`);
+    if (num(plan.weightPct) && num(plan.capPct) && plan.weightPct > plan.capPct + 0.05) {
+      v.push(`超仓位上限 ${plan.weightPct.toFixed(1)}%>${fx(plan.capPct, 1)}%`);
     }
     if (num(plan.rr) && plan.rr < 1) v.push(`盈亏比 ${fx(plan.rr)}`);
   }
   const group = v.length ? "bad" : plan ? "ok" : "unknown";
-  const R = plan && num(plan.stopDistPct) && plan.stopDistPct > 0 && num(r.return_pct) ? r.return_pct / plan.stopDistPct : null;
-  const stopHit = !!(plan && num(plan.stop) && num(r.latest_price) && r.latest_price <= plan.stop);
-  return { plan, v, group, R, stopHit };
+  const dist = plan && num(plan.stopDistPct) && plan.stopDistPct > 0 ? plan.stopDistPct : null;
+  const R = dist && num(r.return_pct) ? r.return_pct / dist : null;
+  // Server checks every bar's low since T+1 (gap-downs fill at the open); old local plans only have the close.
+  const stopHit = r.stop_hit_date ? true : !!(plan && !plan.server && num(plan.stop) && num(r.latest_price) && r.latest_price <= plan.stop);
+  // Result had the stop been executed as planned.
+  const planRet = r.stop_hit_date && num(r.exit_if_stopped_pct) ? r.exit_if_stopped_pct : r.return_pct;
+  const planR = dist && num(planRet) ? planRet / dist : null;
+  return { plan, v, group, R, stopHit, planRet, planR };
 }
 
 const JOURNAL_GROUPS = [
@@ -1526,11 +1552,14 @@ function journalStats(list) {
   if (!n) return null;
   const wins = settled.filter((x) => x.r.return_pct > 0).length;
   const Rs = settled.filter((x) => num(x.d.R)).map((x) => x.d.R);
+  const pRs = settled.filter((x) => num(x.d.planR)).map((x) => x.d.planR);
   return {
     n,
     win: (wins / n) * 100,
     avg: settled.reduce((a, x) => a + x.r.return_pct, 0) / n,
     avgR: Rs.length ? Rs.reduce((a, b) => a + b, 0) / Rs.length : null,
+    avgPlanR: pRs.length ? pRs.reduce((a, b) => a + b, 0) / pRs.length : null,
+    stopped: settled.filter((x) => x.d.stopHit).length,
     pnl: settled.reduce((a, x) => a + (x.r.pnl_yuan || 0), 0),
     worst: Math.min(...settled.map((x) => x.r.return_pct)),
   };
@@ -1544,7 +1573,7 @@ function renderJournal(rows) {
     const s = journalStats(enriched.filter((x) => x.d.group === key));
     if (!s) return "";
     return `<tr title="${esc(tip)}"><td>${label}</td><td class="num">${s.n}</td><td class="num">${s.win.toFixed(0)}%</td>
-      <td class="num ${dirCls(s.avg)}">${sgn(s.avg)}</td><td class="num">${fmtR(s.avgR)}</td>
+      <td class="num ${dirCls(s.avg)}">${sgn(s.avg)}</td><td class="num">${fmtR(s.avgR)}</td><td class="num">${fmtR(s.avgPlanR)}</td><td class="num">${s.stopped}</td>
       <td class="num ${dirCls(s.worst)}">${sgn(s.worst)}</td><td class="num ${dirCls(s.pnl)}">${signedYuan(s.pnl)}</td></tr>`;
   }).join("");
   const all = journalStats(enriched);
@@ -1557,10 +1586,10 @@ function renderJournal(rows) {
   );
   const foot = [];
   if (Object.keys(vCount).length) foot.push(`违规分布：${Object.entries(vCount).map(([k, n]) => `${esc(k)} ${n}`).join(" · ")}。`);
-  foot.push("R = 至今收益 / 入场时止损距离（含滑点），−1R 即一笔完整止损。“已破止损”按最新收盘价判断，不含盘中最低价。");
+  foot.push("R = 至今收益 / 入场时止损距离（含滑点），−1R 即一笔完整止损。“触及止损”按入场次日起每日最低价判断，跳空低开按开盘价成交；“按止损执行 R”与“平均 R”的差距就是没执行止损的代价（或运气）。");
   if (all && all.n < 20) foot.push(`已结算 ${all.n} 笔，少于 20 笔时组间差异主要是运气。`);
   $("journal-summary").innerHTML = all
-    ? `<table class="jr-stats"><thead><tr><th></th><th class="num">笔数</th><th class="num">胜率</th><th class="num">平均收益</th><th class="num">平均 R</th><th class="num">最差</th><th class="num">合计盈亏</th></tr></thead>
+    ? `<table class="jr-stats"><thead><tr><th></th><th class="num">笔数</th><th class="num">胜率</th><th class="num">平均收益</th><th class="num">平均 R</th><th class="num" title="触及止损的单子按止损成交计（跳空按开盘价）">按止损执行 R</th><th class="num">触及止损</th><th class="num">最差</th><th class="num">合计盈亏</th></tr></thead>
         <tbody>${statRows}</tbody></table><div class="fineprint">${foot.join(" ")}</div>`
     : "";
 
@@ -1581,17 +1610,22 @@ function renderJournal(rows) {
           <td class="num">${fx(r.entry_price)}</td>
           <td class="num">${num(r.amount_yuan) ? `${(r.amount_yuan / 1e4).toFixed(1)}万` : "—"}</td>
           <td class="num mono">${planTxt}</td>
-          <td><div class="tags">${tags}${d.stopHit ? '<span class="tag tag-risk">已破止损</span>' : ""}</div></td>
+          <td><div class="tags">${tags}${
+            d.stopHit
+              ? `<span class="tag tag-risk" title="${r.stop_hit_date ? `按止损成交 ${sgn(r.exit_if_stopped_pct)}` : "按最新收盘价判断"}">${r.stop_hit_date ? `${esc(r.stop_hit_date.slice(5))} 触及止损` : "已破止损"}</span>`
+              : ""
+          }</div></td>
           <td class="num ${dirCls(r.return_5d_pct)}">${num(r.return_5d_pct) ? sgn(r.return_5d_pct) : dash}</td>
           <td class="num ${dirCls(r.return_15d_pct)}">${num(r.return_15d_pct) ? sgn(r.return_15d_pct) : dash}</td>
+          <td class="num mono">${num(r.mae_pct) ? `<span class="down">${sgn(r.mae_pct)}</span> / <span class="up">${sgn(r.mfe_pct)}</span>` : dash}</td>
           <td class="num ${dirCls(r.return_pct)}">${sgn(r.return_pct)}</td>
-          <td class="num ${dirCls(d.R)}">${fmtR(d.R)}</td>
+          <td class="num ${dirCls(d.R)}">${fmtR(d.R)}${r.stop_hit_date && num(d.planR) ? `<small title="按止损执行">计划 ${fmtR(d.planR)}</small>` : ""}</td>
           <td class="num ${dirCls(r.pnl_yuan)}">${num(r.pnl_yuan) ? signedYuan(r.pnl_yuan) : "—"}</td>
           <td class="num"><button class="del-btn" data-del-id="${r.id}" title="删除" aria-label="删除">×</button></td>
         </tr>`;
         })
         .join("")
-    : `<tr><td colspan="12" class="empty">暂无模拟单。在右侧点击「记录模拟单」，会同时保存入场时的止损、盈亏比与仓位上限，用于纪律复盘。</td></tr>`;
+    : `<tr><td colspan="13" class="empty">暂无模拟单。在右侧点击「记录模拟单」，会同时保存入场时的止损、盈亏比与仓位上限，用于纪律复盘。</td></tr>`;
 }
 
 async function logPaperTrade() {
@@ -1612,6 +1646,12 @@ async function logPaperTrade() {
         : null;
     amount = p ? (p.maxShares > 0 ? p.maxShares * price : p.lotCost) : 100000;
   }
+  const stop = num(lv.stop) ? lv.stop : null;
+  const target1 = lv.targets[0] ? lv.targets[0].price : null;
+  const rr = num(lv.rr) ? lv.rr : null;
+  const acute = !!(ps && (ps.is_acute_crash_day || ps.max_position_pct <= 0));
+  const structure = clean(a.risk.pullback_vs_breakdown.verdict_label);
+  const weightPct = equity ? Math.round((amount / equity) * 10000) / 100 : null;
   try {
     const resp = await fetch("/api/journal", {
       method: "POST",
@@ -1625,23 +1665,18 @@ async function logPaperTrade() {
         market_regime: a.market_weather.regime,
         overall_light: a.risk.overall_light,
         note: "模拟单",
+        stop_price: stop,
+        stop_dist_pct: stopDistPct,
+        target_1: target1,
+        risk_reward_ratio: rr,
+        cap_pct: capPct,
+        weight_pct: weightPct,
+        acute_crash_day: acute,
+        structure_label: structure || null,
       }),
     });
     if (!resp.ok) throw new Error("记录模拟单失败");
-    const entry = await resp.json();
-    localStorage.setItem(
-      planKey(entry.id),
-      JSON.stringify({
-        stop: num(lv.stop) ? lv.stop : null,
-        stopDistPct,
-        target1: lv.targets[0] ? lv.targets[0].price : null,
-        rr: num(lv.rr) ? lv.rr : null,
-        capPct,
-        acute: !!(ps && (ps.is_acute_crash_day || ps.max_position_pct <= 0)),
-        equity,
-        structure: clean(a.risk.pullback_vs_breakdown.verdict_label),
-      })
-    );
+    await resp.json();
     $("paper-amt").value = "";
     await loadJournal();
     switchTab("journal");
@@ -1739,10 +1774,15 @@ function setView(view) {
   $("workspace").classList.toggle("hidden", view !== "stock");
   $("radar-view").classList.toggle("hidden", view !== "radar");
   $("pf-view").classList.toggle("hidden", view !== "pf");
+  $("wl-view").classList.toggle("hidden", view !== "wl");
   const url = new URL(location.href);
   if (view === "stock") url.searchParams.delete("v");
   else url.searchParams.set("v", view);
   history.replaceState(null, "", url);
+  if (view === "wl") {
+    renderWlScan();
+    if (!wl.data && !wl.loading && wl.list.length) loadWatchlistScan();
+  }
   if (view === "pf") {
     renderPortfolio();
     if (!pf.data && pf.holdings.length) loadPortfolio();
@@ -1755,6 +1795,312 @@ function setView(view) {
     state.klineChart && state.klineChart.resize();
     state.cyqChart && state.cyqChart.resize();
   }
+}
+
+/* ---------------- Watchlist scan (list stays in the browser) ---------------- */
+
+const WL_KEY = "cyq_watchlist";
+const WL_SNAP_KEY = "cyq_wl_snap";
+const WL_MAX = 30;
+const wl = {
+  list: (() => {
+    try {
+      const v = JSON.parse(localStorage.getItem(WL_KEY) || "null");
+      if (Array.isArray(v)) return v.filter((x) => x && /^\d{6}$/.test(x.code)).slice(0, WL_MAX);
+    } catch (_) {
+      /* fall through to defaults */
+    }
+    return WATCHLIST.map(([code, name]) => ({ code, name }));
+  })(),
+  data: null,
+  loading: false,
+  error: null,
+  ctrl: null,
+  started: 0,
+  timer: null,
+  sort: { key: null, dir: 1 },
+};
+const saveWl = () => localStorage.setItem(WL_KEY, JSON.stringify(wl.list));
+
+// Short labels for hard-warning codes. Market-wide ones are shown once in the banner, not per row.
+const WARN_LABEL = {
+  OVERHEAD_TRAP_WALL: "套牢墙",
+  OVERHEAD_TRAP_MED: "上方套牢盘",
+  CHIP_DISPERSED: "筹码发散",
+  CHIP_MIGRATION_TOP: "筹码高位派发",
+  CHIP_MIGRATION_NEUTRAL: "筹码迁移未定",
+  LONG_TERM_DISTRIBUTION: "3 年派发",
+  CHASING_RISK_HIGH: "追高",
+  CHASING_RISK_MED: "偏高",
+  HEAVY_SELL_VOLUME: "放量下杀",
+  VOLUME_NEUTRAL: "量能未确认",
+  VOLATILITY_SPIKE: "下杀烈度",
+  LOCKUP_HAZARD: "解禁",
+  HOLDERS_SURGE: "户数激增",
+  FUND_OUTFLOW: "主力流出",
+};
+const WARN_RED = new Set(["OVERHEAD_TRAP_WALL", "CHIP_MIGRATION_TOP", "LONG_TERM_DISTRIBUTION", "CHASING_RISK_HIGH", "HEAVY_SELL_VOLUME", "VOLATILITY_SPIKE", "HOLDERS_SURGE"]);
+const MARKET_WARNS = new Set(["MARKET_BEAR_VETO"]);
+const BIND_LABEL = { acute_crash: "急跌日", market_regime: "大盘", risk_budget: "止损距离" };
+const PATTERN_LABEL = { pattern_a: "形态A", pattern_b: "形态B" };
+const LIGHT_RANK = { red: 0, yellow: 1, green: 2 };
+const LIGHT_CN = { red: "红", yellow: "黄", green: "绿" };
+
+// Same exchange rules as the backend: STAR 200 + 1, BSE 100 + 1, others 100 / 100.
+function lotRulesFor(code) {
+  if (/^68[89]/.test(code)) return [200, 1];
+  if (/^(8|4|92)/.test(code)) return [100, 1];
+  return [100, 100];
+}
+
+// Keep the scan of the previous trading day so new warnings and light changes stand out.
+function wlSnapshot(resp) {
+  let snap;
+  try {
+    snap = JSON.parse(localStorage.getItem(WL_SNAP_KEY) || "{}") || {};
+  } catch (_) {
+    snap = {};
+  }
+  if (resp.is_historical) return null;
+  const rows = {};
+  resp.items.forEach((x) => {
+    if (x.data_ok) rows[x.code] = { light: x.overall_light, warns: x.hard_warning_codes || [] };
+  });
+  if (snap.cur && snap.cur.date && snap.cur.date < resp.as_of_date) snap.prev = snap.cur;
+  // Merge so codes scanned in an earlier batch the same day are not forgotten.
+  const sameDay = snap.cur && snap.cur.date === resp.as_of_date ? snap.cur.rows : {};
+  snap.cur = { date: resp.as_of_date, rows: { ...sameDay, ...rows } };
+  localStorage.setItem(WL_SNAP_KEY, JSON.stringify(snap));
+  return snap.prev || null;
+}
+
+function wlTick() {
+  if (!wl.loading) return;
+  const s = Math.round((Date.now() - wl.started) / 1000);
+  $("wl-time").textContent = `扫描中 ${s}s${s >= 8 ? " · 当日首次扫描每只约 3 秒" : ""}`;
+}
+
+async function loadWatchlistScan() {
+  const codes = wl.list.map((x) => x.code);
+  if (wl.ctrl) wl.ctrl.abort();
+  if (!codes.length) {
+    Object.assign(wl, { data: null, loading: false, error: null, ctrl: null });
+    return renderWlScan();
+  }
+  const ctrl = new AbortController();
+  const timeout = setTimeout(() => ctrl.abort(), 240000);
+  Object.assign(wl, { loading: true, error: null, ctrl, started: Date.now() });
+  clearInterval(wl.timer);
+  wl.timer = setInterval(wlTick, 1000);
+  renderWlScan();
+  wlTick();
+  try {
+    const resp = await fetch(`/api/watchlist-scan?codes=${codes.join(",")}`, { signal: ctrl.signal });
+    const body = await resp.json();
+    if (wl.ctrl !== ctrl) return;
+    if (!resp.ok) throw new Error(typeof body.detail === "string" ? body.detail : "自选扫描失败");
+    body.prev = wlSnapshot(body);
+    wl.data = body;
+    // Fill in names the user typed as bare codes.
+    let named = false;
+    body.items.forEach((x) => {
+      const e = wl.list.find((w) => w.code === x.code);
+      if (e && x.name && x.name !== x.code && e.name !== x.name) {
+        e.name = x.name;
+        named = true;
+      }
+    });
+    if (named) {
+      saveWl();
+      renderWatchlist();
+    }
+  } catch (err) {
+    if (wl.ctrl !== ctrl) return;
+    wl.error = err.name === "AbortError" ? "扫描超时（4 分钟），请稍后重试或减少自选数量" : err.message;
+  } finally {
+    clearTimeout(timeout);
+    if (wl.ctrl === ctrl) {
+      clearInterval(wl.timer);
+      wl.loading = false;
+      wl.ctrl = null;
+      renderWlScan();
+    }
+  }
+}
+
+function wlSortVal(x, key) {
+  if (!x || !x.data_ok) return null;
+  if (key === "light") return LIGHT_RANK[x.overall_light];
+  if (key === "code") return x.code;
+  return x[key];
+}
+
+function renderWlScan() {
+  const d = wl.data;
+  const byCode = {};
+  (d ? d.items : []).forEach((x) => (byCode[x.code] = x));
+  const prev = d && d.prev ? d.prev.rows : null;
+  const equity = getEquity();
+  $("wl-run").disabled = wl.loading || !wl.list.length;
+  if (!wl.loading) $("wl-time").textContent = d ? `截至 ${d.as_of_date}` : "";
+  $("wl-head").textContent = `自选 ${wl.list.length}/${WL_MAX}`;
+  $("wl-lot-th").textContent = equity ? "1 手占比" : "1 手";
+
+  document.querySelectorAll("#wl-view th[data-wsort]").forEach((th) => {
+    th.classList.toggle("sorted", th.dataset.wsort === wl.sort.key);
+    th.dataset.dir = th.dataset.wsort === wl.sort.key ? (wl.sort.dir > 0 ? "asc" : "desc") : "";
+  });
+
+  let entries = wl.list.map((w, idx) => ({ w, idx, x: byCode[w.code] }));
+  if (wl.sort.key) {
+    const k = wl.sort.key;
+    entries = entries.slice().sort((a, b) => {
+      const va = wlSortVal(a.x, k);
+      const vb = wlSortVal(b.x, k);
+      if (va === null || va === undefined) return vb === null || vb === undefined ? 0 : 1;
+      if (vb === null || vb === undefined) return -1;
+      return (va < vb ? -1 : va > vb ? 1 : 0) * wl.sort.dir;
+    });
+  }
+
+  const tb = $("wl-tbody");
+  if (!wl.list.length) {
+    tb.innerHTML = '<tr class="r-empty"><td colspan="12">输入代码添加自选，或在个股页点顶栏的 + 加入当前标的。</td></tr>';
+  } else {
+    tb.innerHTML = entries
+      .map(({ w, idx, x }) => {
+        const nm = x && x.name && x.name !== x.code ? x.name : w.name || "";
+        const etf = x && x.asset_type === "etf";
+        const stk = `<td class="stk"><b>${esc(nm || w.code)}</b><span>${esc(w.code)}</span>${etf ? ' <span class="tag">ETF</span>' : ""}</td>`;
+        const del = `<td class="num"><button class="btn btn-icon wl-del" title="移出自选" aria-label="移出自选">×</button></td>`;
+        if (!x) {
+          const msg = wl.loading ? "扫描中…" : d ? "尚未扫描，点「扫描」更新" : "";
+          return `<tr data-code="${w.code}" data-idx="${idx}">${stk}<td colspan="10" class="muted">${msg}</td>${del}</tr>`;
+        }
+        if (!x.data_ok) {
+          return `<tr data-code="${w.code}" data-idx="${idx}">${stk}<td colspan="10"><span class="warn">${esc(clean(x.error_reason || "数据获取失败"))}</span></td>${del}</tr>`;
+        }
+        const d2 = etf ? 3 : 2;
+        const p = prev && prev[x.code];
+        const lightChg = p && p.light && p.light !== x.overall_light;
+        const rowWarns = (x.hard_warning_codes || []).filter((c) => !MARKET_WARNS.has(c));
+        const warns = rowWarns
+          .map((c) => {
+            const isNew = p && !(p.warns || []).includes(c);
+            const cls = WARN_RED.has(c) ? "tag-risk" : "tag-warn";
+            return `<span class="tag ${cls}${isNew ? " tag-new" : ""}" title="${esc(c)}${isNew ? " · 较上一交易日新增" : ""}">${esc(WARN_LABEL[c] || c)}${isNew ? "<i>新</i>" : ""}</span>`;
+          })
+          .join("");
+        const rrBad = num(x.risk_reward_ratio) && x.risk_reward_ratio < 1;
+        let lot = '<span class="muted">—</span>';
+        const [minLot, step] = lotRulesFor(x.code);
+        const lp = lotPlan({ price: x.price, minLot, step, capPct: x.max_position_pct, equity });
+        if (lp) {
+          lot = equity
+            ? `<span class="${lp.overCap ? "bad" : ""}" title="${minLot} 股 ${fmtYuan(lp.lotCost)}${lp.overCap ? "，超过仓位上限" : `，上限内最多 ${lp.maxShares} 股`}">${lp.lotPct < 0.1 ? "<0.1" : fx(lp.lotPct, 1)}%</span>`
+            : `<span title="${minLot} 股">${fmtYuan(lp.lotCost)}</span>`;
+        }
+        const pat = x.historical_pattern_hit
+          ? `<span class="muted" title="历史回测形态，样本外未证实稳定超额，不作为买入依据">${esc(PATTERN_LABEL[x.historical_pattern_hit] || x.historical_pattern_hit)} · 未验证</span>`
+          : "";
+        const fin = x.asset_type === "etf" || x.fin_red_flag_count === null || x.fin_red_flag_count === undefined
+          ? '<span class="muted">—</span>'
+          : x.fin_red_flag_count > 0
+            ? `<span class="bad">${x.fin_red_flag_count}</span>`
+            : '<span class="muted">0</span>';
+        return `<tr data-code="${w.code}" data-idx="${idx}">
+          ${stk}
+          <td class="num mono">${fx(x.price, d2)}<small class="${dirCls(x.change_pct)}">${sgn(x.change_pct, 2)}</small></td>
+          <td><span class="sev sev-${esc(x.overall_light)}"></span>${esc(clean(x.structure_label))}${lightChg ? ` <span class="tag tag-new" title="上一交易日 ${esc(d.prev.date)}">${LIGHT_CN[p.light] || p.light}→${LIGHT_CN[x.overall_light] || ""}</span>` : ""}</td>
+          <td class="num mono">${fx(x.stop_price, d2)}<small>−${fx(x.dist_to_stop_pct, 1)}%</small></td>
+          <td class="num mono">${fx(x.target_1, d2)}<small>+${fx(x.dist_to_target_pct, 1)}%</small></td>
+          <td class="num mono ${rrBad ? "bad" : ""}">${fx(x.risk_reward_ratio)}</td>
+          <td class="num mono">${num(x.max_position_pct) ? `${fx(x.max_position_pct, 1)}%` : "—"}<small>${esc(BIND_LABEL[x.binding_constraint] || "")}</small></td>
+          <td class="num mono">${lot}</td>
+          <td><div class="tags">${warns}</div></td>
+          <td>${pat}</td>
+          <td class="num mono">${fin}</td>
+          ${del}
+        </tr>`;
+      })
+      .join("");
+  }
+
+  const banner = $("wl-banner");
+  const bn = [];
+  if (d && d.market_weather_label) bn.push(`大盘：${esc(clean(d.market_weather_label))}，所有标的的仓位上限都不超过这一档。`);
+  banner.innerHTML = bn.join("");
+  banner.classList.toggle("hidden", !bn.length || d.market_weather_regime === "bull");
+
+  const notes = [];
+  if (wl.error) notes.push(`<span class="warn">${esc(wl.error)}</span>`);
+  if (d) {
+    if (d.upstream_failed) notes.push(`<span class="warn">行情源暂不可用：${esc(clean(d.upstream_error || ""))}</span>`);
+    (d.warnings || []).forEach((w) => notes.push(`<span class="warn">${esc(clean(w))}</span>`));
+    if (wl.list.some((w) => !byCode[w.code])) notes.unshift('<span class="warn">有新加入的自选尚未扫描，点「扫描」更新。</span>');
+    notes.push(
+      d.prev
+        ? `“新”标记与信号灯变化对比的是上一交易日 ${esc(d.prev.date)} 的扫描结果。`
+        : "从下一个交易日起，新出现的警报和信号灯变化会被标出。"
+    );
+    notes.push("止损与目标按筹码结构计算；仓位上限 = min(大盘档位, 单笔止损亏损 ≤ 1% 总资金)。点击行打开个股详情。");
+    notes.push(esc(clean(d.disclaimer)));
+  }
+  $("wl-note").innerHTML = notes.join("<br/>");
+}
+
+function addToWatchlist(code, name = "") {
+  if (!/^\d{6}$/.test(code)) return false;
+  if (wl.list.find((w) => w.code === code)) return true;
+  if (wl.list.length >= WL_MAX) {
+    showError(`自选最多 ${WL_MAX} 只`);
+    return false;
+  }
+  wl.list.push({ code, name });
+  saveWl();
+  renderWatchlist();
+  return true;
+}
+
+function setupWatchlistScan() {
+  $("wl-add").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const raw = $("wl-add-code").value.trim();
+    const codes = raw.split(/[\s,，;；]+/).filter(Boolean);
+    const bad = codes.filter((c) => !/^\d{6}$/.test(c));
+    if (!codes.length || bad.length) return showError(`请输入 6 位代码${bad.length ? `（无效：${bad.slice(0, 3).join("、")}）` : ""}`);
+    clearError();
+    codes.forEach((c) => addToWatchlist(c));
+    $("wl-add-code").value = "";
+    renderWlScan();
+  });
+  $("wl-run").addEventListener("click", loadWatchlistScan);
+  $("wl-tbody").addEventListener("click", (e) => {
+    const tr = e.target.closest("tr[data-code]");
+    if (!tr) return;
+    if (e.target.closest(".wl-del")) {
+      const i = wl.list.findIndex((w) => w.code === tr.dataset.code);
+      if (i >= 0) wl.list.splice(i, 1);
+      saveWl();
+      renderWatchlist();
+      renderWlScan();
+    } else {
+      selectTicker(tr.dataset.code);
+    }
+  });
+  document.querySelector("#wl-view thead").addEventListener("click", (e) => {
+    const th = e.target.closest("th[data-wsort]");
+    if (!th) return;
+    const k = th.dataset.wsort;
+    if (wl.sort.key !== k) wl.sort = { key: k, dir: 1 };
+    else if (wl.sort.dir === 1) wl.sort.dir = -1;
+    else wl.sort = { key: null, dir: 1 };
+    renderWlScan();
+  });
+  $("wl-star").addEventListener("click", () => {
+    const a = state.analysis;
+    if (a && addToWatchlist(a.code, a.name)) renderWlScan();
+  });
 }
 
 /* ---------------- Portfolio risk (holdings stay in the browser) ---------------- */
@@ -1968,6 +2314,7 @@ function setupPortfolio() {
     renderLotBox();
     renderSubs();
     renderPortfolio();
+    renderWlScan();
   });
   $("pf-add").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -2261,6 +2608,7 @@ document.addEventListener("DOMContentLoaded", () => {
     renderSubs();
     $("pf-equity").value = v > 0 ? String(v) : "";
     renderPortfolio();
+    renderWlScan();
   });
   $("subs-sort").addEventListener("click", (e) => {
     const b = e.target.closest(".seg-btn");
@@ -2310,7 +2658,9 @@ document.addEventListener("DOMContentLoaded", () => {
   loadAnalysis();
   setupRadar();
   setupPortfolio();
+  setupWatchlistScan();
   if (qs.get("v") === "pf") setView("pf");
+  if (qs.get("v") === "wl") setView("wl");
   if (qs.get("v") === "radar") {
     if (qs.get("rp") === "spec") document.querySelector('#radar-tabs [data-rpane="spec"]').click();
     setView("radar");

@@ -17,6 +17,7 @@
     <div class="seg" id="view-tabs">
       <button class="seg-btn active" data-view="stock">个股</button>
       <button class="seg-btn" data-view="radar">资金雷达</button>
+      <button class="seg-btn" data-view="wl">自选扫描</button>
       <button class="seg-btn" data-view="pf">组合</button>
     </div>
 
@@ -39,6 +40,7 @@
 
     <div class="topbar-right">
       <div class="watchlist" id="watchlist"></div>
+      <button id="wl-star" class="btn btn-icon hidden" title="加入自选" aria-label="加入自选">+</button>
       <button id="settings-btn" class="btn btn-ghost" title="大模型 API 设置">设置</button>
     </div>
   </header>
@@ -168,7 +170,7 @@
         <div class="pane" data-pane="journal">
           <div class="journal-summary mono" id="journal-summary"></div>
           <table class="table">
-            <thead><tr><th>日期</th><th>标的</th><th class="num">入场</th><th class="num">金额</th><th class="num">止损 / R:R</th><th>纪律</th><th class="num">+5日</th><th class="num">+15日</th><th class="num">至今</th><th class="num">R</th><th class="num">盈亏(元)</th><th></th></tr></thead>
+            <thead><tr><th>日期</th><th>标的</th><th class="num">入场</th><th class="num">金额</th><th class="num">止损 / R:R</th><th>纪律</th><th class="num">+5日</th><th class="num">+15日</th><th class="num" title="入场次日起最低价 / 最高价相对入场价">最大浮亏 / 浮盈</th><th class="num">至今</th><th class="num">R</th><th class="num">盈亏(元)</th><th></th></tr></thead>
             <tbody id="journal-tbody"></tbody>
           </table>
         </div>
@@ -333,6 +335,37 @@
         <p class="fineprint r-note" id="spec-note"></p>
       </section>
     </div>
+  </main>
+
+  <main class="radar hidden" id="wl-view">
+    <div class="radar-bar">
+      <div class="pf-title">自选扫描 <span class="section-note">自选列表只存本机，最多 30 只</span></div>
+      <div class="radar-meta">
+        <span class="muted mono" id="wl-time"></span>
+        <button id="wl-run" class="btn btn-primary">扫描</button>
+      </div>
+    </div>
+
+    <section class="r-section">
+      <div class="r-head">
+        <span class="r-title" id="wl-head">自选</span>
+        <form id="wl-add" class="pf-add" autocomplete="off">
+          <input id="wl-add-code" class="input mono" placeholder="代码，可逗号分隔多只" spellcheck="false" />
+          <button class="btn btn-ghost" type="submit">添加</button>
+        </form>
+      </div>
+      <p id="wl-banner" class="r-degraded hidden"></p>
+      <table class="table r-table wl-table">
+        <thead><tr>
+          <th data-wsort="code">标的</th><th class="num" data-wsort="change_pct">现价</th><th data-wsort="light">信号 · 结构</th>
+          <th class="num" data-wsort="dist_to_stop_pct">止损</th><th class="num" data-wsort="dist_to_target_pct">目标 1</th>
+          <th class="num" data-wsort="risk_reward_ratio">盈亏比</th><th class="num" data-wsort="max_position_pct">仓位上限</th>
+          <th class="num" id="wl-lot-th" title="填写总资金后计算">1 手</th><th>警报</th><th>形态</th><th class="num" data-wsort="fin_red_flag_count">财报红旗</th><th></th>
+        </tr></thead>
+        <tbody id="wl-tbody"></tbody>
+      </table>
+      <p id="wl-note" class="fineprint"></p>
+    </section>
   </main>
 
   <main class="radar hidden" id="pf-view">
