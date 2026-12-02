@@ -1877,7 +1877,7 @@ function wlSnapshot(resp) {
 function wlTick() {
   if (!wl.loading) return;
   const s = Math.round((Date.now() - wl.started) / 1000);
-  $("wl-time").textContent = `扫描中 ${s}s${s >= 8 ? " · 当日首次扫描每只约 3 秒" : ""}`;
+  $("wl-time").textContent = `扫描中 ${s}s${s >= 8 ? " · 当日首次扫描每只约 7 秒，之后当天秒开" : ""}`;
 }
 
 async function loadWatchlistScan() {
@@ -1888,7 +1888,7 @@ async function loadWatchlistScan() {
     return renderWlScan();
   }
   const ctrl = new AbortController();
-  const timeout = setTimeout(() => ctrl.abort(), 240000);
+  const timeout = setTimeout(() => ctrl.abort(), 360000);
   Object.assign(wl, { loading: true, error: null, ctrl, started: Date.now() });
   clearInterval(wl.timer);
   wl.timer = setInterval(wlTick, 1000);
@@ -1916,7 +1916,7 @@ async function loadWatchlistScan() {
     }
   } catch (err) {
     if (wl.ctrl !== ctrl) return;
-    wl.error = err.name === "AbortError" ? "扫描超时（4 分钟），请稍后重试或减少自选数量" : err.message;
+    wl.error = err.name === "AbortError" ? "扫描超时（6 分钟），请稍后重试或减少自选数量" : err.message;
   } finally {
     clearTimeout(timeout);
     if (wl.ctrl === ctrl) {
@@ -1983,26 +1983,34 @@ function renderWlScan() {
         const d2 = etf ? 3 : 2;
         const p = prev && prev[x.code];
         const lightChg = p && p.light && p.light !== x.overall_light;
-        const rowWarns = (x.hard_warning_codes || []).filter((c) => !MARKET_WARNS.has(c));
-        const warns = rowWarns
-          .map((c) => {
-            const isNew = p && !(p.warns || []).includes(c);
-            const cls = WARN_RED.has(c) ? "tag-risk" : "tag-warn";
-            return `<span class="tag ${cls}${isNew ? " tag-new" : ""}" title="${esc(c)}${isNew ? " · 较上一交易日新增" : ""}">${esc(WARN_LABEL[c] || c)}${isNew ? "<i>新</i>" : ""}</span>`;
+        // Prefer the server's severity/title; fall back to codes for older responses.
+        const briefs = (x.hard_warnings && x.hard_warnings.length
+          ? x.hard_warnings.filter((w) => w.severity !== "green")
+          : (x.hard_warning_codes || []).map((c) => ({ code: c, severity: WARN_RED.has(c) ? "red" : "yellow", title: "" }))
+        ).filter((w) => !MARKET_WARNS.has(w.code));
+        const warns = briefs
+          .map((w) => {
+            const isNew = p && !(p.warns || []).includes(w.code);
+            const cls = w.severity === "red" ? "tag-risk" : "tag-warn";
+            const tip = `${clean(w.title || w.code)}${isNew ? " · 较上一交易日新增" : ""}`;
+            return `<span class="tag ${cls}${isNew ? " tag-new" : ""}" title="${esc(tip)}">${esc(WARN_LABEL[w.code] || w.code)}${isNew ? "<i>新</i>" : ""}</span>`;
           })
           .join("");
         const rrBad = num(x.risk_reward_ratio) && x.risk_reward_ratio < 1;
         let lot = '<span class="muted">—</span>';
-        const [minLot, step] = lotRulesFor(x.code);
+        const [minLot, step] = x.min_lot_shares > 0 ? [x.min_lot_shares, x.lot_step_shares || x.min_lot_shares] : lotRulesFor(x.code);
         const lp = lotPlan({ price: x.price, minLot, step, capPct: x.max_position_pct, equity });
         if (lp) {
           lot = equity
             ? `<span class="${lp.overCap ? "bad" : ""}" title="${minLot} 股 ${fmtYuan(lp.lotCost)}${lp.overCap ? "，超过仓位上限" : `，上限内最多 ${lp.maxShares} 股`}">${lp.lotPct < 0.1 ? "<0.1" : fx(lp.lotPct, 1)}%</span>`
             : `<span title="${minLot} 股">${fmtYuan(lp.lotCost)}</span>`;
         }
-        const pat = x.historical_pattern_hit
-          ? `<span class="muted" title="历史回测形态，样本外未证实稳定超额，不作为买入依据">${esc(PATTERN_LABEL[x.historical_pattern_hit] || x.historical_pattern_hit)} · 未验证</span>`
-          : "";
+        const patName = clean(x.historical_pattern_label || "").split(" · ")[0] || PATTERN_LABEL[x.historical_pattern_hit] || x.historical_pattern_hit;
+        const pat = !x.historical_pattern_hit
+          ? ""
+          : x.historical_pattern_oos_confirmed === true
+            ? `<span title="${esc(clean(x.historical_pattern_label || ""))} · 样本外已证实">${esc(patName)}</span>`
+            : `<span class="muted" title="${esc(clean(x.historical_pattern_label || ""))} · 样本外未证实稳定超额，不作为买入依据">${esc(patName)} · 未验证</span>`;
         const fin = x.asset_type === "etf" || x.fin_red_flag_count === null || x.fin_red_flag_count === undefined
           ? '<span class="muted">—</span>'
           : x.fin_red_flag_count > 0
@@ -2012,10 +2020,10 @@ function renderWlScan() {
           ${stk}
           <td class="num mono">${fx(x.price, d2)}<small class="${dirCls(x.change_pct)}">${sgn(x.change_pct, 2)}</small></td>
           <td><span class="sev sev-${esc(x.overall_light)}"></span>${esc(clean(x.structure_label))}${lightChg ? ` <span class="tag tag-new" title="上一交易日 ${esc(d.prev.date)}">${LIGHT_CN[p.light] || p.light}→${LIGHT_CN[x.overall_light] || ""}</span>` : ""}</td>
-          <td class="num mono">${fx(x.stop_price, d2)}<small>−${fx(x.dist_to_stop_pct, 1)}%</small></td>
-          <td class="num mono">${fx(x.target_1, d2)}<small>+${fx(x.dist_to_target_pct, 1)}%</small></td>
+          <td class="num mono">${num(x.stop_price) ? `${fx(x.stop_price, d2)}<small>−${fx(x.dist_to_stop_pct, 1)}%</small>` : "—"}</td>
+          <td class="num mono">${num(x.target_1) ? `${fx(x.target_1, d2)}<small>+${fx(x.dist_to_target_pct, 1)}%</small>` : '<span class="muted" title="上方没有可用的筹码阻力位">—</span>'}</td>
           <td class="num mono ${rrBad ? "bad" : ""}">${fx(x.risk_reward_ratio)}</td>
-          <td class="num mono">${num(x.max_position_pct) ? `${fx(x.max_position_pct, 1)}%` : "—"}<small>${esc(BIND_LABEL[x.binding_constraint] || "")}</small></td>
+          <td class="num mono" title="${num(x.effective_risk_dist_pct) ? `有效止损距离 ${fx(x.effective_risk_dist_pct, 2)}%（含滑点）` : ""}">${num(x.max_position_pct) ? `${fx(x.max_position_pct, 1)}%` : "—"}<small>${esc(BIND_LABEL[x.binding_constraint] || "")}</small></td>
           <td class="num mono">${lot}</td>
           <td><div class="tags">${warns}</div></td>
           <td>${pat}</td>
@@ -2036,7 +2044,9 @@ function renderWlScan() {
   if (wl.error) notes.push(`<span class="warn">${esc(wl.error)}</span>`);
   if (d) {
     if (d.upstream_failed) notes.push(`<span class="warn">行情源暂不可用：${esc(clean(d.upstream_error || ""))}</span>`);
-    (d.warnings || []).forEach((w) => notes.push(`<span class="warn">${esc(clean(w))}</span>`));
+    (d.warnings || []).filter((w) => !/extras_partial/.test(w)).forEach((w) => notes.push(`<span class="warn">${esc(clean(w))}</span>`));
+    const partial = d.items.filter((x) => x.data_ok && x.extras_partial).length;
+    if (partial) notes.push(`<span class="warn">${partial} 只的附加数据不全（多为主力资金流接口断连），资金流相关警报本次未参与判定。</span>`);
     if (wl.list.some((w) => !byCode[w.code])) notes.unshift('<span class="warn">有新加入的自选尚未扫描，点「扫描」更新。</span>');
     notes.push(
       d.prev
