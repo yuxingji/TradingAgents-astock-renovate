@@ -1781,7 +1781,16 @@ function setView(view) {
   history.replaceState(null, "", url);
   if (view === "wl") {
     renderWlScan();
-    if (!wl.data && !wl.loading && wl.list.length) loadWatchlistScan();
+    if (!wl.data && !wl.loading && wl.list.length) {
+      loadWlSnapshot().then((ok) => {
+        const have = ok && wl.data && wl.list.every((w) => wl.data.items.some((x) => x.code === w.code));
+        if (!have && !wl.loading) loadWatchlistScan();
+        else renderWlScan();
+      });
+    }
+    refreshWlStatus();
+    clearInterval(wl.statusTimer);
+    wl.statusTimer = setInterval(() => state.view === "wl" && refreshWlStatus(), 30000);
   }
   if (view === "pf") {
     renderPortfolio();
@@ -1800,7 +1809,6 @@ function setView(view) {
 /* ---------------- Watchlist scan (list stays in the browser) ---------------- */
 
 const WL_KEY = "cyq_watchlist";
-const WL_SNAP_KEY = "cyq_wl_snap";
 const WL_MAX = 30;
 const wl = {
   list: (() => {
@@ -1819,8 +1827,129 @@ const wl = {
   started: 0,
   timer: null,
   sort: { key: null, dir: 1 },
+  diff: null, // server day-over-day comparison for the snapshot on screen
+  summary: null,
+  cfg: null, // server watchlist config + scheduler status
+  synced: false,
+  statusTimer: null,
 };
-const saveWl = () => localStorage.setItem(WL_KEY, JSON.stringify(wl.list));
+// Codes are saved by the local server (needed for the after-close scan); names are cached here.
+let wlPutTimer = null;
+const saveWl = () => {
+  localStorage.setItem(WL_KEY, JSON.stringify(wl.list));
+  if (!wl.synced) return;
+  clearTimeout(wlPutTimer);
+  wlPutTimer = setTimeout(() => putWatchlist({ codes: wl.list.map((w) => w.code) }), 400);
+};
+
+async function putWatchlist(body) {
+  try {
+    const resp = await fetch("/api/watchlist", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(typeof data.detail === "string" ? data.detail : "保存自选失败");
+    wl.cfg = data;
+    renderWlSchedule();
+    return true;
+  } catch (err) {
+    showError(err.message);
+    return false;
+  }
+}
+
+// Server list wins; a browser-only list from before is uploaded once.
+async function syncWatchlist() {
+  try {
+    const resp = await fetch("/api/watchlist");
+    if (!resp.ok) return;
+    const cfg = await resp.json();
+    wl.cfg = cfg;
+    wl.synced = true;
+    if (!cfg.codes.length && wl.list.length) {
+      await putWatchlist({ codes: wl.list.map((w) => w.code) });
+    } else if (cfg.codes.length) {
+      const names = {};
+      wl.list.forEach((w) => (names[w.code] = w.name));
+      wl.list = cfg.codes.map((code) => ({ code, name: names[code] || "" }));
+      localStorage.setItem(WL_KEY, JSON.stringify(wl.list));
+    }
+    renderWatchlist();
+    renderWlSchedule();
+    if (state.view === "wl") renderWlScan();
+  } catch (_) {
+    /* offline: keep the local list */
+  }
+}
+
+// Latest saved snapshot opens instantly; it also carries the comparison with the previous trading day.
+async function loadWlSnapshot() {
+  try {
+    const resp = await fetch("/api/watchlist/snapshots/latest");
+    if (!resp.ok) return false;
+    const d = await resp.json();
+    if (d.scheduler && wl.cfg) wl.cfg.scheduler = d.scheduler;
+    if (!d.has_snapshot || !d.snapshot) return false;
+    if (wl.data && wl.data.as_of_date > d.snapshot.as_of_date) return false;
+    wl.data = { ...d.snapshot, snapshot_created_at: d.snapshot_created_at, snapshot_source: d.snapshot_source };
+    fillWlNames(d.snapshot.items);
+    wl.diff = d.diff && d.diff.has_previous ? d.diff : null;
+    wl.summary = d.diff ? d.diff.summary_lines : null;
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+// Names come from scan results; the server stores codes only.
+function fillWlNames(items) {
+  let named = false;
+  (items || []).forEach((x) => {
+    const e = wl.list.find((w) => w.code === x.code);
+    if (e && x.name && x.name !== x.code && e.name !== x.name) {
+      e.name = x.name;
+      named = true;
+    }
+  });
+  if (named) {
+    localStorage.setItem(WL_KEY, JSON.stringify(wl.list));
+    renderWatchlist();
+  }
+}
+
+const SRC_LABEL = { scheduled: "盘后自动", scheduled_retry: "盘后自动", manual_trigger: "手动", manual_scan: "手动", api_scan: "手动" };
+
+function renderWlSchedule() {
+  const cfg = wl.cfg;
+  const box = $("wl-sched");
+  if (!cfg) return box.classList.add("hidden");
+  box.classList.remove("hidden");
+  $("wl-sched-on").checked = !!cfg.schedule_enabled;
+  if (document.activeElement !== $("wl-sched-time")) $("wl-sched-time").value = cfg.schedule_time || "15:20";
+  const st = cfg.scheduler || {};
+  const bits = [];
+  if (st.is_running) bits.push("后台扫描中…");
+  else if (st.last_run_at) {
+    const fail = st.last_run_failed ? ` · ${st.last_run_failed} 只失败` : "";
+    bits.push(`上次 ${esc(st.last_run_at.slice(5, 16))}${st.last_run_duration_sec ? ` · ${Math.round(st.last_run_duration_sec)}s` : ""}${fail}`);
+  }
+  if (cfg.schedule_enabled && st.next_run_at) bits.push(`下次 ${esc(st.next_run_at.slice(5))}`);
+  $("wl-sched-status").innerHTML = bits.join(" · ");
+  $("wl-sched-status").title = "时间均为北京时间";
+}
+
+async function refreshWlStatus() {
+  try {
+    const resp = await fetch("/api/watchlist/schedule/status");
+    if (!resp.ok) return;
+    const st = await resp.json();
+    const was = wl.cfg && wl.cfg.scheduler && wl.cfg.scheduler.is_running;
+    if (wl.cfg) wl.cfg.scheduler = st;
+    renderWlSchedule();
+    // A background run just finished: show its snapshot.
+    if (was && !st.is_running && (await loadWlSnapshot())) renderWlScan();
+  } catch (_) {
+    /* ignore */
+  }
+}
 
 // Short labels for hard-warning codes. Market-wide ones are shown once in the banner, not per row.
 const WARN_LABEL = {
@@ -1853,27 +1982,6 @@ function lotRulesFor(code) {
   return [100, 100];
 }
 
-// Keep the scan of the previous trading day so new warnings and light changes stand out.
-function wlSnapshot(resp) {
-  let snap;
-  try {
-    snap = JSON.parse(localStorage.getItem(WL_SNAP_KEY) || "{}") || {};
-  } catch (_) {
-    snap = {};
-  }
-  if (resp.is_historical) return null;
-  const rows = {};
-  resp.items.forEach((x) => {
-    if (x.data_ok) rows[x.code] = { light: x.overall_light, warns: x.hard_warning_codes || [] };
-  });
-  if (snap.cur && snap.cur.date && snap.cur.date < resp.as_of_date) snap.prev = snap.cur;
-  // Merge so codes scanned in an earlier batch the same day are not forgotten.
-  const sameDay = snap.cur && snap.cur.date === resp.as_of_date ? snap.cur.rows : {};
-  snap.cur = { date: resp.as_of_date, rows: { ...sameDay, ...rows } };
-  localStorage.setItem(WL_SNAP_KEY, JSON.stringify(snap));
-  return snap.prev || null;
-}
-
 function wlTick() {
   if (!wl.loading) return;
   const s = Math.round((Date.now() - wl.started) / 1000);
@@ -1899,21 +2007,13 @@ async function loadWatchlistScan() {
     const body = await resp.json();
     if (wl.ctrl !== ctrl) return;
     if (!resp.ok) throw new Error(typeof body.detail === "string" ? body.detail : "自选扫描失败");
-    body.prev = wlSnapshot(body);
     wl.data = body;
-    // Fill in names the user typed as bare codes.
-    let named = false;
-    body.items.forEach((x) => {
-      const e = wl.list.find((w) => w.code === x.code);
-      if (e && x.name && x.name !== x.code && e.name !== x.name) {
-        e.name = x.name;
-        named = true;
-      }
-    });
-    if (named) {
-      saveWl();
-      renderWatchlist();
-    }
+    wl.diff = null;
+    wl.summary = null;
+    fillWlNames(body.items);
+    // A full, clean scan of the saved list is stored as today's snapshot; fetch it for the comparison.
+    await loadWlSnapshot();
+    refreshWlStatus();
   } catch (err) {
     if (wl.ctrl !== ctrl) return;
     wl.error = err.name === "AbortError" ? "扫描超时（6 分钟），请稍后重试或减少自选数量" : err.message;
@@ -1939,10 +2039,11 @@ function renderWlScan() {
   const d = wl.data;
   const byCode = {};
   (d ? d.items : []).forEach((x) => (byCode[x.code] = x));
-  const prev = d && d.prev ? d.prev.rows : null;
+  const chg = {};
+  if (wl.diff) wl.diff.changes.forEach((c) => (chg[c.code] = c));
   const equity = getEquity();
   $("wl-run").disabled = wl.loading || !wl.list.length;
-  if (!wl.loading) $("wl-time").textContent = d ? `截至 ${d.as_of_date}` : "";
+  if (!wl.loading) $("wl-time").textContent = d ? `截至 ${d.as_of_date}${d.snapshot_created_at ? ` · ${SRC_LABEL[d.snapshot_source] || "已保存"}扫描于 ${d.snapshot_created_at.slice(5, 16)}` : ""}` : "";
   $("wl-head").textContent = `自选 ${wl.list.length}/${WL_MAX}`;
   $("wl-lot-th").textContent = equity ? "1 手占比" : "1 手";
 
@@ -1981,8 +2082,9 @@ function renderWlScan() {
           return `<tr data-code="${w.code}" data-idx="${idx}">${stk}<td colspan="10"><span class="warn">${esc(clean(x.error_reason || "数据获取失败"))}</span></td>${del}</tr>`;
         }
         const d2 = etf ? 3 : 2;
-        const p = prev && prev[x.code];
-        const lightChg = p && p.light && p.light !== x.overall_light;
+        const c = chg[x.code];
+        const lightChg = c && c.light_change !== "unchanged" && c.prev_light;
+        const newCodes = new Set(c ? c.new_warnings.map((w) => w.code) : []);
         // Prefer the server's severity/title; fall back to codes for older responses.
         const briefs = (x.hard_warnings && x.hard_warnings.length
           ? x.hard_warnings.filter((w) => w.severity !== "green")
@@ -1990,7 +2092,7 @@ function renderWlScan() {
         ).filter((w) => !MARKET_WARNS.has(w.code));
         const warns = briefs
           .map((w) => {
-            const isNew = p && !(p.warns || []).includes(w.code);
+            const isNew = newCodes.has(w.code);
             const cls = w.severity === "red" ? "tag-risk" : "tag-warn";
             const tip = `${clean(w.title || w.code)}${isNew ? " · 较上一交易日新增" : ""}`;
             return `<span class="tag ${cls}${isNew ? " tag-new" : ""}" title="${esc(tip)}">${esc(WARN_LABEL[w.code] || w.code)}${isNew ? "<i>新</i>" : ""}</span>`;
@@ -2014,12 +2116,12 @@ function renderWlScan() {
         const fin = x.asset_type === "etf" || x.fin_red_flag_count === null || x.fin_red_flag_count === undefined
           ? '<span class="muted">—</span>'
           : x.fin_red_flag_count > 0
-            ? `<span class="bad">${x.fin_red_flag_count}</span>`
+            ? `<span class="bad">${x.fin_red_flag_count}${c && c.fin_red_flag_increased ? `<small title="上一交易日 ${num(c.prev_fin_red_flag_count) ? c.prev_fin_red_flag_count : "—"}">新增</small>` : ""}</span>`
             : '<span class="muted">0</span>';
         return `<tr data-code="${w.code}" data-idx="${idx}">
           ${stk}
           <td class="num mono">${fx(x.price, d2)}<small class="${dirCls(x.change_pct)}">${sgn(x.change_pct, 2)}</small></td>
-          <td><span class="sev sev-${esc(x.overall_light)}"></span>${esc(clean(x.structure_label))}${lightChg ? ` <span class="tag tag-new" title="上一交易日 ${esc(d.prev.date)}">${LIGHT_CN[p.light] || p.light}→${LIGHT_CN[x.overall_light] || ""}</span>` : ""}</td>
+          <td><span class="sev sev-${esc(x.overall_light)}"></span>${esc(clean(x.structure_label))}${lightChg ? ` <span class="tag tag-new ${c.light_change === "worsened" ? "tag-risk" : "tag-pos"}" title="上一交易日 ${esc(wl.diff.prev_as_of_date)}">${LIGHT_CN[c.prev_light] || c.prev_light}→${LIGHT_CN[c.curr_light] || ""}</span>` : ""}${c && c.breached_prev_stop ? ` <span class="tag tag-risk tag-new" title="昨日止损 ${fx(c.prev_stop_price, d2)}">收盘跌破昨日止损</span>` : ""}</td>
           <td class="num mono">${num(x.stop_price) ? `${fx(x.stop_price, d2)}<small>−${fx(x.dist_to_stop_pct, 1)}%</small>` : "—"}</td>
           <td class="num mono">${num(x.target_1) ? `${fx(x.target_1, d2)}<small>+${fx(x.dist_to_target_pct, 1)}%</small>` : '<span class="muted" title="上方没有可用的筹码阻力位">—</span>'}</td>
           <td class="num mono ${rrBad ? "bad" : ""}">${fx(x.risk_reward_ratio)}</td>
@@ -2036,9 +2138,16 @@ function renderWlScan() {
 
   const banner = $("wl-banner");
   const bn = [];
-  if (d && d.market_weather_label) bn.push(`大盘：${esc(clean(d.market_weather_label))}，所有标的的仓位上限都不超过这一档。`);
+  if (d && d.market_weather_label && d.market_weather_regime !== "bull") bn.push(`大盘：${esc(clean(d.market_weather_label))}，所有标的的仓位上限都不超过这一档。`);
   banner.innerHTML = bn.join("");
-  banner.classList.toggle("hidden", !bn.length || d.market_weather_regime === "bull");
+  banner.classList.toggle("hidden", !bn.length);
+
+  const sum = $("wl-summary");
+  const lines = wl.diff ? wl.summary || [] : [];
+  sum.innerHTML = lines.length
+    ? `<div class="wl-sum-h">较上一交易日 ${esc(wl.diff.prev_as_of_date)}</div><ul>${lines.map((l) => `<li>${esc(clean(l))}</li>`).join("")}</ul>`
+    : "";
+  sum.classList.toggle("hidden", !lines.length);
 
   const notes = [];
   if (wl.error) notes.push(`<span class="warn">${esc(wl.error)}</span>`);
@@ -2046,12 +2155,12 @@ function renderWlScan() {
     if (d.upstream_failed) notes.push(`<span class="warn">行情源暂不可用：${esc(clean(d.upstream_error || ""))}</span>`);
     (d.warnings || []).filter((w) => !/extras_partial/.test(w)).forEach((w) => notes.push(`<span class="warn">${esc(clean(w))}</span>`));
     const partial = d.items.filter((x) => x.data_ok && x.extras_partial).length;
-    if (partial) notes.push(`<span class="warn">${partial} 只的附加数据不全（多为主力资金流接口断连），资金流相关警报本次未参与判定。</span>`);
+    if (partial && !(d.warnings || []).some((w) => /资金流|附加数据/.test(w))) notes.push(`<span class="warn">${partial} 只的附加数据不全（多为主力资金流接口断连），资金流相关警报本次未参与判定。</span>`);
     if (wl.list.some((w) => !byCode[w.code])) notes.unshift('<span class="warn">有新加入的自选尚未扫描，点「扫描」更新。</span>');
     notes.push(
-      d.prev
-        ? `“新”标记与信号灯变化对比的是上一交易日 ${esc(d.prev.date)} 的扫描结果。`
-        : "从下一个交易日起，新出现的警报和信号灯变化会被标出。"
+      wl.diff
+        ? `“新”标记与信号灯变化对比的是上一交易日 ${esc(wl.diff.prev_as_of_date)} 的扫描。`
+        : "保存过两个交易日的完整扫描后，新出现的警报和信号灯变化会被标出。"
     );
     notes.push("止损与目标按筹码结构计算；仓位上限 = min(大盘档位, 单笔止损亏损 ≤ 1% 总资金)。点击行打开个股详情。");
     notes.push(esc(clean(d.disclaimer)));
@@ -2085,6 +2194,12 @@ function setupWatchlistScan() {
     renderWlScan();
   });
   $("wl-run").addEventListener("click", loadWatchlistScan);
+  $("wl-sched-on").addEventListener("change", (e) => putWatchlist({ codes: wl.list.map((w) => w.code), schedule_enabled: e.target.checked }));
+  $("wl-sched-time").addEventListener("change", async (e) => {
+    const ok = await putWatchlist({ codes: wl.list.map((w) => w.code), schedule_time: e.target.value });
+    if (!ok) renderWlSchedule();
+  });
+  syncWatchlist();
   $("wl-tbody").addEventListener("click", (e) => {
     const tr = e.target.closest("tr[data-code]");
     if (!tr) return;

@@ -339,8 +339,13 @@
 
   <main class="radar hidden" id="wl-view">
     <div class="radar-bar">
-      <div class="pf-title">自选扫描 <span class="section-note">自选列表只存本机，最多 30 只</span></div>
+      <div class="pf-title">自选扫描 <span class="section-note">最多 30 只，代码保存在本机服务端，用于盘后自动扫描</span></div>
       <div class="radar-meta">
+        <span class="wl-sched hidden" id="wl-sched">
+          <label class="muted"><input type="checkbox" id="wl-sched-on" /> 盘后自动扫描</label>
+          <input id="wl-sched-time" class="input mono" type="time" min="15:05" max="23:59" step="300" />
+          <span class="muted mono" id="wl-sched-status"></span>
+        </span>
         <span class="muted mono" id="wl-time"></span>
         <button id="wl-run" class="btn btn-primary">扫描</button>
       </div>
@@ -355,6 +360,7 @@
         </form>
       </div>
       <p id="wl-banner" class="r-degraded hidden"></p>
+      <div id="wl-summary" class="wl-summary hidden"></div>
       <table class="table r-table wl-table">
         <thead><tr>
           <th data-wsort="code">标的</th><th class="num" data-wsort="change_pct">现价</th><th data-wsort="light">信号 · 结构</th>
