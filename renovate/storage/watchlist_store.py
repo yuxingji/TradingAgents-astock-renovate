@@ -29,6 +29,7 @@ from renovate.data.client import normalize_a_share_code
 from renovate.data.models import WatchlistScanResponse, WatchlistSnapshotSummary
 
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+MIN_SCHEDULE_TIME = "15:30"
 DEFAULT_SCHEDULE_TIME = "15:30"
 MAX_SNAPSHOT_RETENTION = 90
 # Official A-share stock prefixes (SH 60/68, SZ 00/30, BJ 8/4/92) & on-exchange ETF prefixes (51/56/58/15/16)
@@ -61,16 +62,26 @@ class StoredSnapshot:
 
 
 def validate_schedule_time(raw: str) -> str:
-    """Validate Beijing-time after-close HH:MM schedule (allowed range: 15:05..23:59)."""
+    """Validate Beijing-time after-close HH:MM schedule (allowed range: 15:30..23:59)."""
     text = str(raw or "").strip()
     m = _TIME_RE.match(text)
     if not m:
         raise ValueError("定时扫描时间格式须为 HH:MM（如 15:30）。")
     hh, mm = int(m.group(1)), int(m.group(2))
     hhmm = hh * 100 + mm
-    if hhmm < 1505 or hhmm > 2359:
-        raise ValueError("盘后定时扫描时间须设置在 15:05 至 23:59 之间（A股 15:00 收盘后）。")
+    if hhmm < 1530 or hhmm > 2359:
+        raise ValueError("盘后定时扫描时间须设置在 15:30 至 23:59 之间（等待 15:00 收盘后数据最终定稿）。")
     return f"{hh:02d}:{mm:02d}"
+
+
+def clamp_schedule_time(raw: str | None) -> str:
+    """Clamp any schedule time earlier than 15:30 (or malformed) up to 15:30."""
+    text = str(raw or "").strip()
+    m = _TIME_RE.match(text)
+    if not m:
+        return DEFAULT_SCHEDULE_TIME
+    norm = f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
+    return norm if norm >= MIN_SCHEDULE_TIME else MIN_SCHEDULE_TIME
 
 
 def normalize_watchlist_code_list(raw_codes: list[str]) -> list[str]:
@@ -154,6 +165,17 @@ class WatchlistStore:
                     """
                 )
 
+                # Migrate legacy configs with schedule_time earlier than 15:30 (or malformed) to 15:30
+                row = conn.execute("SELECT schedule_time FROM watchlist_config WHERE id = 1").fetchone()
+                if row is not None:
+                    raw_t = str(row["schedule_time"] or "").strip()
+                    clamped_t = clamp_schedule_time(raw_t)
+                    if clamped_t != raw_t:
+                        conn.execute(
+                            "UPDATE watchlist_config SET schedule_time = ? WHERE id = 1",
+                            (clamped_t,),
+                        )
+
     def get_config(self) -> WatchlistConfigRecord:
         with self._lock, closing(self._connect()) as conn:
             row = conn.execute("SELECT * FROM watchlist_config WHERE id = 1").fetchone()
@@ -171,7 +193,7 @@ class WatchlistStore:
         return WatchlistConfigRecord(
             codes=codes,
             schedule_enabled=bool(int(row["schedule_enabled"])),
-            schedule_time=str(row["schedule_time"] or DEFAULT_SCHEDULE_TIME),
+            schedule_time=clamp_schedule_time(row["schedule_time"]),
             updated_at=str(row["updated_at"]),
         )
 

@@ -25,7 +25,7 @@ from renovate.analytics.watchlist_scan import build_watchlist_scan
 from renovate.config import MARKET_TZ
 from renovate.data.client import AShareDataClient
 from renovate.data.models import WatchlistScanResponse, WatchlistSchedulerStatus
-from renovate.storage.watchlist_store import DEFAULT_SCHEDULE_TIME, WatchlistStore
+from renovate.storage.watchlist_store import DEFAULT_SCHEDULE_TIME, WatchlistStore, clamp_schedule_time
 
 logger = logging.getLogger(__name__)
 
@@ -43,8 +43,9 @@ def compute_next_run_at(
     schedule_time: str,
     already_ran_today: bool = False,
 ) -> datetime:
-    """Compute the next weekday Beijing-time datetime for `schedule_time` (`HH:MM`)."""
-    parts = str(schedule_time or DEFAULT_SCHEDULE_TIME).split(":")
+    """Compute the next weekday Beijing-time datetime for effective `max(schedule_time, '15:30')`."""
+    eff_time = clamp_schedule_time(schedule_time)
+    parts = eff_time.split(":")
     hh = int(parts[0])
     mm = int(parts[1]) if len(parts) > 1 else 30
 
@@ -144,10 +145,11 @@ class WatchlistScheduler:
         """Return `(slot, expected_closed_date_str)` for `now`, or `(None, None)` during trading hours."""
         if now.weekday() >= 5:
             return None, None
+        eff_time = clamp_schedule_time(schedule_time)
         hhmm = now.strftime("%H:%M")
         if hhmm < "09:15":
             return "morning", previous_weekday(now.date()).strftime("%Y-%m-%d")
-        if hhmm >= schedule_time:
+        if hhmm >= eff_time:
             return "after_close", now.strftime("%Y-%m-%d")
         return None, None
 
@@ -314,6 +316,7 @@ class WatchlistScheduler:
 
     def get_status(self) -> WatchlistSchedulerStatus:
         cfg = self.store.get_config()
+        eff_time = clamp_schedule_time(cfg.schedule_time)
         now = self._now_fn()
         today_str = now.strftime("%Y-%m-%d")
         after_close_key = (today_str, "after_close")
@@ -324,13 +327,13 @@ class WatchlistScheduler:
                 or (bool(cfg.codes) and self._has_clean_snapshot_covering(today_str, cfg.codes))
             )
             next_dt = (
-                compute_next_run_at(now, cfg.schedule_time, already_ran_today=already_ran_after_close)
+                compute_next_run_at(now, eff_time, already_ran_today=already_ran_after_close)
                 if (cfg.schedule_enabled and cfg.codes)
                 else None
             )
             return WatchlistSchedulerStatus(
                 enabled=cfg.schedule_enabled,
-                schedule_time=cfg.schedule_time,
+                schedule_time=eff_time,
                 is_running=self._is_running,
                 started_at=self._started_at,
                 last_run_at=self._last_run_at,

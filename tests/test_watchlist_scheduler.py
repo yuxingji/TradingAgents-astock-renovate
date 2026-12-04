@@ -247,18 +247,19 @@ def test_compute_watchlist_diff_reports_changes_and_excludes_market_veto_noise()
 
 
 def test_compute_next_run_at_respects_weekdays_and_post_close_cutoff():
-    # Mon 14:00 -> Mon 15:20
+    # Mon 14:00 -> Mon 15:30 (even if legacy "15:20" is passed, clamped to 15:30!)
     mon_pre = datetime(2026, 11, 30, 14, 0, tzinfo=MARKET_TZ)
-    assert compute_next_run_at(mon_pre, "15:20", already_ran_today=False).strftime("%Y-%m-%d %H:%M") == "2026-11-30 15:20"
-    # Mon 15:30 -> Tue 15:20
+    assert compute_next_run_at(mon_pre, "15:30", already_ran_today=False).strftime("%Y-%m-%d %H:%M") == "2026-11-30 15:30"
+    assert compute_next_run_at(mon_pre, "15:20", already_ran_today=False).strftime("%Y-%m-%d %H:%M") == "2026-11-30 15:30"
+    # Mon 15:30 -> Tue 15:30
     mon_post = datetime(2026, 11, 30, 15, 30, tzinfo=MARKET_TZ)
-    assert compute_next_run_at(mon_post, "15:20", already_ran_today=False).strftime("%Y-%m-%d %H:%M") == "2026-12-01 15:20"
-    # Fri 16:00 -> Mon 15:20
+    assert compute_next_run_at(mon_post, "15:30", already_ran_today=False).strftime("%Y-%m-%d %H:%M") == "2026-12-01 15:30"
+    # Fri 16:00 -> Mon 15:30
     fri_post = datetime(2026, 12, 4, 16, 0, tzinfo=MARKET_TZ)
-    assert compute_next_run_at(fri_post, "15:20", already_ran_today=False).strftime("%Y-%m-%d %H:%M") == "2026-12-07 15:20"
-    # Sat 10:00 -> Mon 15:20
+    assert compute_next_run_at(fri_post, "15:30", already_ran_today=False).strftime("%Y-%m-%d %H:%M") == "2026-12-07 15:30"
+    # Sat 10:00 -> Mon 15:30
     sat = datetime(2026, 12, 5, 10, 0, tzinfo=MARKET_TZ)
-    assert compute_next_run_at(sat, "15:20", already_ran_today=False).strftime("%Y-%m-%d %H:%M") == "2026-12-07 15:20"
+    assert compute_next_run_at(sat, "15:30", already_ran_today=False).strftime("%Y-%m-%d %H:%M") == "2026-12-07 15:30"
 
 
 def test_scheduler_after_close_holiday_idempotency_and_single_retry(tmp_path: Path):
@@ -296,7 +297,7 @@ def test_scheduler_after_close_holiday_idempotency_and_single_retry(tmp_path: Pa
             return []
 
     store = WatchlistStore(tmp_path / "sc_wl.sqlite3")
-    store.save_config(["300308", "600519"], schedule_enabled=True, schedule_time="15:20")
+    store.save_config(["300308", "600519"], schedule_enabled=True, schedule_time="15:30")
     sched = WatchlistScheduler(
         client=_SchedClient(),  # type: ignore[arg-type]
         store=store,
@@ -304,26 +305,26 @@ def test_scheduler_after_close_holiday_idempotency_and_single_retry(tmp_path: Pa
         now_fn=lambda: state["now"],
     )
 
-    # 1. Before 15:20 -> do not run
+    # 1. Before 15:30 -> do not run
     assert sched.should_run_scheduled() == (False, False)
 
     # 2. Weekend -> do not run
     state["now"] = datetime(2026, 12, 5, 16, 0, tzinfo=MARKET_TZ)
     assert sched.should_run_scheduled() == (False, False)
 
-    # 3. Weekday 15:25 -> runs, gets partial failure (600519 fails)
-    state["now"] = datetime(2026, 12, 2, 15, 25, tzinfo=MARKET_TZ)
+    # 3. Weekday 15:35 -> runs, gets partial failure (600519 fails)
+    state["now"] = datetime(2026, 12, 2, 15, 35, tzinfo=MARKET_TZ)
     assert sched.should_run_scheduled() == (True, False)
     r1 = sched.run_once(source="scheduled", is_retry=False)
     assert r1 is not None and r1.failed_count == 1
     assert sched.get_status().last_run_status == "partial"
 
-    # 4. Two minutes later (15:27) -> too soon for retry
-    state["now"] = datetime(2026, 12, 2, 15, 27, tzinfo=MARKET_TZ)
+    # 4. Two minutes later (15:37) -> too soon for retry
+    state["now"] = datetime(2026, 12, 2, 15, 37, tzinfo=MARKET_TZ)
     assert sched.should_run_scheduled() == (False, False)
 
-    # 5. 11 minutes later (15:36) -> single retry fires; 600519 recovers -> status=ok!
-    state["now"] = datetime(2026, 12, 2, 15, 36, tzinfo=MARKET_TZ)
+    # 5. 11 minutes later (15:46) -> single retry fires; 600519 recovers -> status=ok!
+    state["now"] = datetime(2026, 12, 2, 15, 46, tzinfo=MARKET_TZ)
     state["fail_second"] = False
     assert sched.should_run_scheduled() == (True, True)
     r2 = sched.run_once(source="scheduled_retry", is_retry=True)
@@ -335,11 +336,11 @@ def test_scheduler_after_close_holiday_idempotency_and_single_retry(tmp_path: Pa
     assert sched.should_run_scheduled() == (False, False)
 
     # 7. Weekday holiday (2026-12-03 wall date, but market last bar is still 2026-12-02) -> runs once, then stops!
-    state["now"] = datetime(2026, 12, 3, 15, 25, tzinfo=MARKET_TZ)
+    state["now"] = datetime(2026, 12, 3, 15, 35, tzinfo=MARKET_TZ)
     assert sched.should_run_scheduled() == (True, False)
     r_hol = sched.run_once(source="scheduled", is_retry=False)
     assert r_hol is not None and r_hol.as_of_date == "2026-12-02"
-    state["now"] = datetime(2026, 12, 3, 15, 30, tzinfo=MARKET_TZ)
+    state["now"] = datetime(2026, 12, 3, 15, 40, tzinfo=MARKET_TZ)
     assert sched.should_run_scheduled() == (False, False)
 
 
@@ -411,10 +412,10 @@ def test_api_watchlist_persistence_snapshots_diff_and_run_now_end_to_end(tmp_pat
 
         # 2. Save watchlist & schedule
         assert tc.put("/api/watchlist", json={"codes": ["300308"], "schedule_time": "10:00"}).status_code == 400
-        rp = tc.put("/api/watchlist", json={"codes": ["300308", "515880", "300308"], "schedule_enabled": True, "schedule_time": "15:25"})
+        rp = tc.put("/api/watchlist", json={"codes": ["300308", "515880", "300308"], "schedule_enabled": True, "schedule_time": "15:35"})
         assert rp.status_code == 200
         assert rp.json()["codes"] == ["300308", "515880"]
-        assert rp.json()["schedule_time"] == "15:25"
+        assert rp.json()["schedule_time"] == "15:35"
 
         # Seed a previous trading day's snapshot so latest returns a real cross-day diff
         wl_store.save_snapshot(
@@ -600,3 +601,65 @@ def test_market_ttl_stays_10m_through_1530_then_switches_overnight():
     expected_overnight = 17 * 3600 + 45 * 60
     assert AShareDataClient._market_day_ttl(False, now=t1530) == expected_overnight
     assert _compute_cache_ttl(False, now=t1530) == expected_overnight
+
+
+def test_schedule_time_min_1530_migration_validation_and_trigger_cutoff(tmp_path: Path):
+    """Legacy DB '15:20' migrates to '15:30'; PUT 15:20 returns 400; 15:25 does not trigger, 15:30 triggers."""
+    import sqlite3
+
+    db_path = tmp_path / "legacy_wl.sqlite3"
+    # 1. Seed a legacy SQLite DB containing schedule_time='15:20'
+    conn = sqlite3.connect(db_path)
+    with conn:
+        conn.execute(
+            """
+            CREATE TABLE watchlist_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                codes_json TEXT NOT NULL,
+                schedule_enabled INTEGER NOT NULL DEFAULT 1,
+                schedule_time TEXT NOT NULL DEFAULT '15:20',
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO watchlist_config (id, codes_json, schedule_enabled, schedule_time, updated_at) "
+            "VALUES (1, '[\"688981\",\"300476\"]', 1, '15:20', '2026-12-02 23:50:00')"
+        )
+    conn.close()
+
+    # Opening WatchlistStore must migrate '15:20' -> '15:30' both in memory and on disk
+    store = WatchlistStore(db_path)
+    rec = store.get_config()
+    assert rec.codes == ["688981", "300476"]
+    assert rec.schedule_time == "15:30"
+    conn_check = sqlite3.connect(db_path)
+    raw_db_time = conn_check.execute("SELECT schedule_time FROM watchlist_config WHERE id = 1").fetchone()[0]
+    conn_check.close()
+    assert raw_db_time == "15:30"
+
+    # 2. PUT 15:20 and 15:29 rejected with HTTP 400; 15:30 accepted
+    cfg = AppConfig(
+        cache_db_path=tmp_path / "c.sqlite3",
+        journal_db_path=tmp_path / "j.sqlite3",
+        watchlist_db_path=db_path,
+        enable_scheduler=False,
+    )
+    app = create_app(config=cfg, watchlist_store=store)
+    tc = TestClient(app)
+    r_1520 = tc.put("/api/watchlist", json={"codes": ["688981", "300476"], "schedule_time": "15:20"})
+    assert r_1520.status_code == 400
+    assert "15:30" in r_1520.json()["detail"]
+    assert tc.put("/api/watchlist", json={"codes": ["688981", "300476"], "schedule_time": "15:29"}).status_code == 400
+    r_1530 = tc.put("/api/watchlist", json={"codes": ["688981", "300476"], "schedule_time": "15:30"})
+    assert r_1530.status_code == 200
+    assert r_1530.json()["schedule_time"] == "15:30"
+
+    # 3. Scheduler cutoff: 15:25 MUST NOT trigger; 15:30 MUST trigger; next_run_at at 15:25 is 15:30 today
+    clock = {"now": datetime(2026, 12, 3, 15, 25, tzinfo=MARKET_TZ)}
+    sched = WatchlistScheduler(client=None, store=store, now_fn=lambda: clock["now"])  # type: ignore[arg-type]
+    assert sched.should_run_scheduled() == (False, False)
+    assert sched.get_status().next_run_at == "2026-12-03 15:30"
+
+    clock["now"] = datetime(2026, 12, 3, 15, 30, tzinfo=MARKET_TZ)
+    assert sched.should_run_scheduled() == (True, False)
