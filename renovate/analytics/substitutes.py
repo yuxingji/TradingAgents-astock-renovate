@@ -134,7 +134,8 @@ def _compute_cache_ttl(is_hist: bool, now: datetime | None = None) -> int:
     cur = now or datetime.now(MARKET_TZ)
     wd = cur.weekday()
     hhmm = cur.hour * 100 + cur.minute
-    if wd < 5 and 915 <= hhmm < 1505:
+    # Keep 10m TTL through 15:30 so unsettled 15:05-15:30 closing bars are never locked overnight
+    if wd < 5 and 915 <= hhmm < 1530:
         return 600
 
     # Find next weekday 09:15

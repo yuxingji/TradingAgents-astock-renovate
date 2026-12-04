@@ -81,7 +81,7 @@ def test_watchlist_store_config_validation_and_snapshot_quality_guard(tmp_path: 
     cfg0 = store.get_config()
     assert cfg0.codes == []
     assert cfg0.schedule_enabled is True
-    assert cfg0.schedule_time == "15:20"
+    assert cfg0.schedule_time == "15:30"
 
     # Deduplication & normalization
     cfg1 = store.save_config(["sh600519", "300308.SZ", "300308", "515880"], schedule_enabled=True, schedule_time="15:30")
@@ -399,7 +399,7 @@ def test_api_watchlist_persistence_snapshots_diff_and_run_now_end_to_end(tmp_pat
         r0 = tc.get("/api/watchlist")
         assert r0.status_code == 200
         assert r0.json()["codes"] == []
-        assert r0.json()["schedule_time"] == "15:20"
+        assert r0.json()["schedule_time"] == "15:30"
 
         # Empty run-now rejected with HTTP 400
         assert tc.post("/api/watchlist/schedule/run-now").status_code == 400
@@ -467,3 +467,136 @@ def test_api_watchlist_persistence_snapshots_diff_and_run_now_end_to_end(tmp_pat
         emoji_re = re.compile(r"[\U0001F000-\U0001FAFF\u2300-\u23FF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]")
         assert not emoji_re.search(r_warm.text)
         assert "extras_partial" not in " ".join(r_warm.json().get("warnings", []))
+
+
+def test_scheduler_morning_catchup_when_prev_day_missing_and_skips_when_present(tmp_path: Path):
+    """Weekday 00:00-09:15 must catch up when previous trading day snapshot is missing, and skip when present."""
+    rng = np.random.default_rng(95)
+    market_date = {"d": "2026-12-02"}
+    clock = {"now": datetime(2026, 12, 3, 8, 50, tzinfo=MARKET_TZ)}
+
+    class _MorningClient:
+        def __init__(self):
+            self.cache = SqliteTTLCache(tmp_path / "m_cache.sqlite3")
+
+        def _fetch_tencent_batch_quotes(self, codes: list[str]):
+            return {c: {"code": c, "name": c} for c in codes}
+
+        def resolve_ticker(self, user_input: str):
+            return user_input, user_input
+
+        def fetch_quote(self, code: str, as_of_date: str | None = None):
+            return QuoteSnapshot(code=code, name=code, price=100.0)
+
+        def fetch_market_breadth_snapshot(self):
+            return {"advancing": 2500, "declining": 2100, "flat": 100, "total_amount_yi": 12000.0, "index_amounts_yi": {}}
+
+        def fetch_daily_kline(self, code: str, as_of_date: str | None = None, years: int = 6, **kwargs):
+            end_d = market_date["d"]
+            if kwargs.get("is_index"):
+                return _make_ohlcv(np.full(120, 0.0005), start_price=3800.0, end_date=end_d), False
+            return _make_ohlcv(rng.normal(0.001, 0.02, size=120), start_price=500.0, end_date=end_d), False
+
+        def fetch_stock_extras(self, code: str, as_of_date: str | None = None, include_dragon_tiger: bool = True):
+            return StockExtras()
+
+        def fetch_financial_summary_lite(self, code: str, as_of_date: str | None = None, max_periods: int = 8):
+            return []
+
+    store = WatchlistStore(tmp_path / "m_wl.sqlite3")
+    store.save_config(["300308", "510300"], schedule_enabled=True, schedule_time="15:30")
+    sched = WatchlistScheduler(
+        client=_MorningClient(),  # type: ignore[arg-type]
+        store=store,
+        now_fn=lambda: clock["now"],
+    )
+
+    # Case A: Yesterday (2026-12-02) had no snapshot -> Thu 08:50 MUST catch up!
+    assert sched.should_run_scheduled() == (True, False)
+    r_am = sched.run_once(source="scheduled_morning", is_retry=False)
+    assert r_am is not None and r_am.as_of_date == "2026-12-02" and r_am.failed_count == 0
+    assert store.get_snapshot("2026-12-02") is not None
+
+    # 5 minutes later (08:55) -> already caught up, MUST NOT re-run
+    clock["now"] = datetime(2026, 12, 3, 8, 55, tzinfo=MARKET_TZ)
+    assert sched.should_run_scheduled() == (False, False)
+    # Next scheduled run MUST still be today's 15:30 after-close slot (NOT pushed to tomorrow!)
+    assert sched.get_status().next_run_at == "2026-12-03 15:30"
+
+    # During trading hours (10:30) -> MUST NOT run
+    clock["now"] = datetime(2026, 12, 3, 10, 30, tzinfo=MARKET_TZ)
+    assert sched.should_run_scheduled() == (False, False)
+
+    # Same day 15:35 after close -> morning catch-up MUST NOT block today's after-close scan!
+    # Simulate 09:15 market-open cache expiration between morning (08:50) and after-close (15:35).
+    sched.client.cache = SqliteTTLCache(tmp_path / "m_cache_pm.sqlite3")
+    market_date["d"] = "2026-12-03"
+    clock["now"] = datetime(2026, 12, 3, 15, 35, tzinfo=MARKET_TZ)
+    assert sched.should_run_scheduled() == (True, False)
+    r_pm = sched.run_once(source="scheduled", is_retry=False)
+    assert r_pm is not None and r_pm.as_of_date == "2026-12-03"
+
+    # Case B: Next morning (Fri 2026-12-04 08:50) already has Thu 2026-12-03 clean snapshot -> MUST NOT run!
+    clock["now"] = datetime(2026, 12, 4, 8, 50, tzinfo=MARKET_TZ)
+    assert sched.should_run_scheduled() == (False, False)
+
+    # Case C: Monday 2026-12-07 08:50 when Friday 2026-12-04 snapshot is missing -> MUST catch up!
+    clock["now"] = datetime(2026, 12, 7, 8, 50, tzinfo=MARKET_TZ)
+    assert sched.should_run_scheduled() == (True, False)
+
+    # Case D: Holiday morning (e.g. Mon 2026-12-07 where market last closed 2026-12-03) -> runs ONCE then stops!
+    r_hol = sched.run_once(source="scheduled_morning", is_retry=False)
+    assert r_hol is not None and r_hol.as_of_date == "2026-12-03"
+    clock["now"] = datetime(2026, 12, 7, 8, 55, tzinfo=MARKET_TZ)
+    assert sched.should_run_scheduled() == (False, False)
+
+
+def test_put_watchlist_rejects_invalid_prefixes_and_lists_all_bad_codes(tmp_path: Path):
+    cfg = AppConfig(
+        cache_db_path=tmp_path / "c.sqlite3",
+        journal_db_path=tmp_path / "j.sqlite3",
+        watchlist_db_path=tmp_path / "w.sqlite3",
+        enable_scheduler=False,
+    )
+    app = create_app(config=cfg)
+    tc = TestClient(app)
+
+    # Rejects 999999, B-share 900901, convertible bond 110001, US ticker AAPL, and lists EVERY bad code!
+    r_bad = tc.put(
+        "/api/watchlist",
+        json={"codes": ["300308", "999999", "900901", "110001", "AAPL", "510300", "920001"]},
+    )
+    assert r_bad.status_code == 400
+    detail = r_bad.json()["detail"]
+    for bad in ("999999", "900901", "110001", "AAPL"):
+        assert bad in detail
+    for good in ("300308", "510300", "920001"):
+        assert good not in detail
+
+    # Accepts all official A-share stock prefixes (60/68/00/30/8/4/92) & ETF prefixes (51/56/58/15/16)
+    valid_all = [
+        "600519", "688981", "000001", "300308", "830799", "430047", "920001",
+        "510300", "560010", "588200", "159915", "161725",
+    ]
+    r_ok = tc.put("/api/watchlist", json={"codes": valid_all})
+    assert r_ok.status_code == 200
+    assert r_ok.json()["codes"] == valid_all
+
+
+def test_market_ttl_stays_10m_through_1530_then_switches_overnight():
+    from renovate.analytics.substitutes import _compute_cache_ttl
+    from renovate.data.client import AShareDataClient
+
+    # 15:10 & 15:29 on Wednesday -> still 600s (10m) so unsettled closing bars are never locked overnight
+    t1510 = datetime(2026, 12, 2, 15, 10, tzinfo=MARKET_TZ)
+    t1529 = datetime(2026, 12, 2, 15, 29, tzinfo=MARKET_TZ)
+    t1530 = datetime(2026, 12, 2, 15, 30, tzinfo=MARKET_TZ)
+    assert AShareDataClient._market_day_ttl(False, now=t1510) == 600
+    assert AShareDataClient._market_day_ttl(False, now=t1529) == 600
+    assert _compute_cache_ttl(False, now=t1510) == 600
+    assert _compute_cache_ttl(False, now=t1529) == 600
+
+    # At 15:30 -> switches to overnight TTL until Thursday 09:15 (17h 45m = 63900s)
+    expected_overnight = 17 * 3600 + 45 * 60
+    assert AShareDataClient._market_day_ttl(False, now=t1530) == expected_overnight
+    assert _compute_cache_ttl(False, now=t1530) == expected_overnight

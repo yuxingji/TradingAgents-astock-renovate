@@ -740,20 +740,21 @@ class AShareDataClient:
         return c.isdigit() and len(c) == 6 and c.startswith(("51", "56", "58", "15", "16"))
 
     @staticmethod
-    def _market_day_ttl(is_hist: bool) -> int:
+    def _market_day_ttl(is_hist: bool, now: datetime | None = None) -> int:
+        """Market-aware cache TTL: 10m during trading & close-settlement (09:15–15:30), overnight after 15:30."""
         if is_hist:
             return 3600 * 24
-        now = datetime.now(MARKET_TZ)
-        wd = now.weekday()
-        hhmm = now.hour * 100 + now.minute
-        if wd < 5 and 915 <= hhmm < 1505:
+        cur = now or datetime.now(MARKET_TZ)
+        wd = cur.weekday()
+        hhmm = cur.hour * 100 + cur.minute
+        if wd < 5 and 915 <= hhmm < 1530:
             return 600
-        target = now.replace(hour=9, minute=15, second=0, microsecond=0)
+        target = cur.replace(hour=9, minute=15, second=0, microsecond=0)
         if not (wd < 5 and hhmm < 915):
             target = target + timedelta(days=1)
             while target.weekday() >= 5:
                 target = target + timedelta(days=1)
-        return max(600, min(int((target - now).total_seconds()), 3600 * 72))
+        return max(600, min(int((target - cur).total_seconds()), 3600 * 72))
 
     def fetch_stock_extras(
         self,

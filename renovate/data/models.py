@@ -791,7 +791,7 @@ class WatchlistConfigUpdate(BaseModel):
 
 class WatchlistSchedulerStatus(BaseModel):
     enabled: bool = True
-    schedule_time: str = "15:20"
+    schedule_time: str = "15:30"
     is_running: bool = False
     started_at: str | None = None
     last_run_at: str | None = None
@@ -808,7 +808,7 @@ class WatchlistSchedulerStatus(BaseModel):
 class WatchlistConfigResponse(BaseModel):
     codes: list[str] = Field(default_factory=list)
     schedule_enabled: bool = True
-    schedule_time: str = "15:20"
+    schedule_time: str = "15:30"
     updated_at: str | None = None
     latest_snapshot_date: str | None = None
     scheduler: WatchlistSchedulerStatus = Field(default_factory=WatchlistSchedulerStatus)

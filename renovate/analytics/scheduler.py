@@ -1,20 +1,21 @@
-"""Background After-Close Watchlist Pre-Warm Scheduler (v0.3 Batch 9).
+"""Background After-Close & Morning Catch-Up Watchlist Pre-Warm Scheduler (v0.3 Batch 9.5).
 
 Runs a lightweight zero-dependency daemon thread inside the FastAPI process:
-- On weekdays (Mon-Fri, Beijing UTC+8) at or after the user's configured `schedule_time`
-  (default `15:20`, 20 minutes after A-share market close), automatically executes
-  `build_watchlist_scan` for the saved watchlist codes and persists the snapshot into
-  `WatchlistStore`.
-- Pre-warms K-line, daily extras, PIT financial red flags, and watchlist response caches
-  through next trading day `09:15`, making next-morning page loads instant.
-- Handles weekday public holidays cleanly without re-running in a loop.
+- After-close window (Mon-Fri, Beijing UTC+8, >= `schedule_time`, default `15:30`):
+  automatically executes `build_watchlist_scan` for the saved watchlist codes and persists
+  the snapshot into `WatchlistStore`.
+- Morning pre-open catch-up window (Mon-Fri, `00:00`–`09:15` Beijing time):
+  if the previous closed trading day (`previous_weekday`) does not yet have a clean
+  snapshot for the saved watchlist (e.g. PC was powered off all evening), runs one catch-up
+  scan so opening the app in the morning is warm without blocking the same day's after-close run.
+- Handles weekday public holidays cleanly via `as_of_date` + per-slot deduplication (no holiday table).
 - Retries at most once (10 minutes later) if a scheduled run ends with partial failures.
 - Exposes non-blocking manual trigger (`trigger_now`) and live runtime status (`get_status`).
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import logging
 import threading
 import time
@@ -24,9 +25,17 @@ from renovate.analytics.watchlist_scan import build_watchlist_scan
 from renovate.config import MARKET_TZ
 from renovate.data.client import AShareDataClient
 from renovate.data.models import WatchlistScanResponse, WatchlistSchedulerStatus
-from renovate.storage.watchlist_store import WatchlistStore
+from renovate.storage.watchlist_store import DEFAULT_SCHEDULE_TIME, WatchlistStore
 
 logger = logging.getLogger(__name__)
+
+
+def previous_weekday(d: date) -> date:
+    """Return the most recent Mon-Fri calendar date strictly before `d`."""
+    prev = d - timedelta(days=1)
+    while prev.weekday() >= 5:
+        prev = prev - timedelta(days=1)
+    return prev
 
 
 def compute_next_run_at(
@@ -35,9 +44,9 @@ def compute_next_run_at(
     already_ran_today: bool = False,
 ) -> datetime:
     """Compute the next weekday Beijing-time datetime for `schedule_time` (`HH:MM`)."""
-    parts = str(schedule_time or "15:20").split(":")
+    parts = str(schedule_time or DEFAULT_SCHEDULE_TIME).split(":")
     hh = int(parts[0])
-    mm = int(parts[1]) if len(parts) > 1 else 20
+    mm = int(parts[1]) if len(parts) > 1 else 30
 
     candidate = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
     if now.weekday() >= 5 or already_ran_today or now >= candidate:
@@ -48,7 +57,7 @@ def compute_next_run_at(
 
 
 class WatchlistScheduler:
-    """Thread-safe after-close pre-warm scheduler for the saved watchlist."""
+    """Thread-safe after-close & morning catch-up pre-warm scheduler for the saved watchlist."""
 
     def __init__(
         self,
@@ -83,12 +92,13 @@ class WatchlistScheduler:
         self._last_run_failed: int = 0
         self._last_error: str | None = None
 
-        # Per-wall-date deduplication & single-retry tracking
-        self._completed_wall_date: str | None = None
-        self._last_attempt_wall_date: str | None = None
+        # Per-(wall_date, slot) deduplication & single-retry tracking
+        # Slots: "morning" (00:00..09:15 catch-up for prev trading day) vs "after_close" (>= schedule_time)
+        self._completed_slots: set[tuple[str, str]] = set()
+        self._last_attempt_slot: tuple[str, str] | None = None
         self._last_attempt_dt: datetime | None = None
         self._last_run_had_partial_failure: bool = False
-        self._retry_used_wall_date: str | None = None
+        self._retry_used_slots: set[tuple[str, str]] = set()
 
         # Hydrate last snapshot info from disk on startup
         latest = self.store.get_latest_snapshot()
@@ -118,15 +128,28 @@ class WatchlistScheduler:
             t.join(timeout=timeout)
         self._thread = None
 
-    def _has_clean_snapshot_for_today(self, today_str: str, codes: list[str]) -> bool:
-        snap = self.store.get_snapshot(today_str)
-        if snap is None:
+    def _has_clean_snapshot_covering(self, min_as_of_date: str, codes: list[str]) -> bool:
+        latest = self.store.get_latest_snapshot()
+        if latest is None:
             return False
         return (
-            snap.response.failed_count == 0
-            and not snap.response.upstream_failed
-            and set(snap.response.codes) == set(codes)
+            latest.as_of_date >= min_as_of_date
+            and latest.response.failed_count == 0
+            and not latest.response.upstream_failed
+            and set(latest.response.codes) == set(codes)
         )
+
+    @staticmethod
+    def _active_slot(now: datetime, schedule_time: str) -> tuple[str | None, str | None]:
+        """Return `(slot, expected_closed_date_str)` for `now`, or `(None, None)` during trading hours."""
+        if now.weekday() >= 5:
+            return None, None
+        hhmm = now.strftime("%H:%M")
+        if hhmm < "09:15":
+            return "morning", previous_weekday(now.date()).strftime("%Y-%m-%d")
+        if hhmm >= schedule_time:
+            return "after_close", now.strftime("%Y-%m-%d")
+        return None, None
 
     def should_run_scheduled(self, now: datetime | None = None) -> tuple[bool, bool]:
         """Return `(should_run, is_retry)` for the current Beijing timestamp."""
@@ -134,24 +157,25 @@ class WatchlistScheduler:
         cfg = self.store.get_config()
         if not cfg.schedule_enabled or not cfg.codes:
             return False, False
-        if cur.weekday() >= 5:
-            return False, False
-        if cur.strftime("%H:%M") < cfg.schedule_time:
+
+        slot, expected_date = self._active_slot(cur, cfg.schedule_time)
+        if slot is None or expected_date is None:
             return False, False
 
         today_str = cur.strftime("%Y-%m-%d")
+        slot_key = (today_str, slot)
         with self._state_lock:
             if self._is_running:
                 return False, False
-            if self._completed_wall_date == today_str:
+            if slot_key in self._completed_slots:
                 return False, False
-            if self._has_clean_snapshot_for_today(today_str, cfg.codes):
-                self._completed_wall_date = today_str
+            if self._has_clean_snapshot_covering(expected_date, cfg.codes):
+                self._completed_slots.add(slot_key)
                 return False, False
-            if self._last_attempt_wall_date == today_str:
+            if self._last_attempt_slot == slot_key:
                 if (
                     self._last_run_had_partial_failure
-                    and self._retry_used_wall_date != today_str
+                    and slot_key not in self._retry_used_slots
                     and self._last_attempt_dt is not None
                     and (cur - self._last_attempt_dt).total_seconds() >= self.retry_delay_sec
                 ):
@@ -164,9 +188,16 @@ class WatchlistScheduler:
             return
         while not self._stop_event.is_set():
             try:
-                should_run, is_retry = self.should_run_scheduled()
+                cur = self._now_fn()
+                should_run, is_retry = self.should_run_scheduled(cur)
                 if should_run:
-                    self.run_once(source="scheduled_retry" if is_retry else "scheduled", is_retry=is_retry)
+                    cfg = self.store.get_config()
+                    slot, _ = self._active_slot(cur, cfg.schedule_time)
+                    if slot == "morning":
+                        src = "scheduled_morning_retry" if is_retry else "scheduled_morning"
+                    else:
+                        src = "scheduled_retry" if is_retry else "scheduled"
+                    self.run_once(source=src, is_retry=is_retry)
             except Exception as exc:
                 logger.exception("Watchlist scheduler loop error: %s", exc)
             if self._stop_event.wait(self.poll_interval_sec):
@@ -183,6 +214,8 @@ class WatchlistScheduler:
 
         cur_start = self._now_fn()
         today_str = cur_start.strftime("%Y-%m-%d")
+        slot = "morning" if (source.startswith("scheduled_morning") or cur_start.strftime("%H:%M") < "09:15") else "after_close"
+        slot_key = (today_str, slot)
         t0 = time.perf_counter()
         try:
             cfg = self.store.get_config()
@@ -195,10 +228,10 @@ class WatchlistScheduler:
                 self._last_run_status = "running"
                 self._last_error = None
                 if source.startswith("scheduled"):
-                    self._last_attempt_wall_date = today_str
+                    self._last_attempt_slot = slot_key
                     self._last_attempt_dt = cur_start
                     if is_retry:
-                        self._retry_used_wall_date = today_str
+                        self._retry_used_slots.add(slot_key)
 
             resp = build_watchlist_scan(client=self.client, raw_codes=cfg.codes)
             self.store.save_snapshot(resp, source=source)
@@ -226,7 +259,9 @@ class WatchlistScheduler:
                 self._last_error = resp.upstream_error
                 self._last_run_had_partial_failure = had_partial
                 if not had_partial:
-                    self._completed_wall_date = today_str
+                    # Prune stale wall-dates to keep set tiny
+                    self._completed_slots = {k for k in self._completed_slots if k[0] == today_str}
+                    self._completed_slots.add(slot_key)
 
             logger.info(
                 "Watchlist pre-warm scan (%s) finished in %.1fs: %d/%d ok (as_of=%s)",
@@ -281,14 +316,15 @@ class WatchlistScheduler:
         cfg = self.store.get_config()
         now = self._now_fn()
         today_str = now.strftime("%Y-%m-%d")
+        after_close_key = (today_str, "after_close")
         with self._state_lock:
-            already_ran = (
-                self._completed_wall_date == today_str
-                or self._last_attempt_wall_date == today_str
-                or (bool(cfg.codes) and self._has_clean_snapshot_for_today(today_str, cfg.codes))
+            already_ran_after_close = (
+                after_close_key in self._completed_slots
+                or self._last_attempt_slot == after_close_key
+                or (bool(cfg.codes) and self._has_clean_snapshot_covering(today_str, cfg.codes))
             )
             next_dt = (
-                compute_next_run_at(now, cfg.schedule_time, already_ran_today=already_ran)
+                compute_next_run_at(now, cfg.schedule_time, already_ran_today=already_ran_after_close)
                 if (cfg.schedule_enabled and cfg.codes)
                 else None
             )

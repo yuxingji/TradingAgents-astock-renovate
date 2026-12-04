@@ -29,8 +29,19 @@ from renovate.data.client import normalize_a_share_code
 from renovate.data.models import WatchlistScanResponse, WatchlistSnapshotSummary
 
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
-DEFAULT_SCHEDULE_TIME = "15:20"
+DEFAULT_SCHEDULE_TIME = "15:30"
 MAX_SNAPSHOT_RETENTION = 90
+# Official A-share stock prefixes (SH 60/68, SZ 00/30, BJ 8/4/92) & on-exchange ETF prefixes (51/56/58/15/16)
+_VALID_A_SHARE_AND_ETF_PREFIXES: tuple[str, ...] = (
+    "60", "68", "00", "30", "8", "4", "92",
+    "51", "56", "58", "15", "16",
+)
+
+
+def is_valid_a_share_or_etf_code(code: str) -> bool:
+    """Return True iff `code` is a 6-digit code in valid A-share stock or ETF prefix ranges."""
+    c = str(code or "").strip()
+    return c.isdigit() and len(c) == 6 and c.startswith(_VALID_A_SHARE_AND_ETF_PREFIXES)
 
 
 @dataclass(frozen=True)
@@ -54,7 +65,7 @@ def validate_schedule_time(raw: str) -> str:
     text = str(raw or "").strip()
     m = _TIME_RE.match(text)
     if not m:
-        raise ValueError("定时扫描时间格式须为 HH:MM（如 15:20）。")
+        raise ValueError("定时扫描时间格式须为 HH:MM（如 15:30）。")
     hh, mm = int(m.group(1)), int(m.group(2))
     hhmm = hh * 100 + mm
     if hhmm < 1505 or hhmm > 2359:
@@ -63,17 +74,36 @@ def validate_schedule_time(raw: str) -> str:
 
 
 def normalize_watchlist_code_list(raw_codes: list[str]) -> list[str]:
-    """Validate and deduplicate 0..30 A-share stock/ETF codes (empty list allowed to clear)."""
+    """Validate and deduplicate 0..30 A-share stock/ETF codes (empty list allowed to clear).
+
+    Rejects out-of-range 6-digit codes (such as `999999`, B-shares, or convertible bonds)
+    and lists every invalid entry explicitly in the error message.
+    """
     dedup: list[str] = []
     seen: set[str] = set()
+    invalid: list[str] = []
     for raw in raw_codes:
         tok = str(raw or "").strip()
         if not tok:
             continue
-        norm = normalize_a_share_code(tok)
+        try:
+            norm = normalize_a_share_code(tok)
+        except ValueError:
+            if tok not in invalid:
+                invalid.append(tok)
+            continue
+        if not is_valid_a_share_or_etf_code(norm):
+            if tok not in invalid:
+                invalid.append(tok)
+            continue
         if norm not in seen:
             seen.add(norm)
             dedup.append(norm)
+    if invalid:
+        raise ValueError(
+            f"包含无效的 A 股或 ETF 代码：{'、'.join(invalid)}"
+            "（仅支持沪深北个股 60/68/00/30/8/4/92 开头及场内 ETF 51/56/58/15/16 开头）。"
+        )
     if len(dedup) > MAX_WATCHLIST_CODES:
         raise ValueError(f"自选股列表最多支持 {MAX_WATCHLIST_CODES} 个代码（当前提交 {len(dedup)} 个）。")
     return dedup
@@ -103,7 +133,7 @@ class WatchlistStore:
                         id INTEGER PRIMARY KEY CHECK (id = 1),
                         codes_json TEXT NOT NULL,
                         schedule_enabled INTEGER NOT NULL DEFAULT 1,
-                        schedule_time TEXT NOT NULL DEFAULT '15:20',
+                        schedule_time TEXT NOT NULL DEFAULT '15:30',
                         updated_at TEXT NOT NULL
                     )
                     """
