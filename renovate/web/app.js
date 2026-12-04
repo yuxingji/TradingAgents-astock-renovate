@@ -1363,7 +1363,7 @@ function renderWatchlist() {
     .slice(0, 6)
     .map(({ code, name }) => `<button class="wl-item ${code === current ? "active" : ""}" data-ticker="${code}" title="${code}">${esc(name || code)}</button>`)
     .join("");
-  $("wl-star").classList.toggle("hidden", !current || wl.list.some((w) => w.code === current));
+  $("wl-star").classList.toggle("hidden", !current || !wlCodeOk(current) || wl.list.some((w) => w.code === current));
 }
 
 /* ---------------- API ---------------- */
@@ -1834,6 +1834,8 @@ const wl = {
   statusTimer: null,
 };
 // Codes are saved by the local server (needed for the after-close scan); names are cached here.
+// Same code ranges the server accepts: SH/SZ/BJ stocks and on-exchange ETFs.
+const wlCodeOk = (c) => /^(60|68|00|30|8|4|92|51|56|58|15|16)\d+$/.test(c) && c.length === 6;
 let wlPutTimer = null;
 const saveWl = () => {
   localStorage.setItem(WL_KEY, JSON.stringify(wl.list));
@@ -1846,7 +1848,17 @@ async function putWatchlist(body) {
   try {
     const resp = await fetch("/api/watchlist", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     const data = await resp.json();
-    if (!resp.ok) throw new Error(typeof data.detail === "string" ? data.detail : "保存自选失败");
+    if (!resp.ok) {
+      // Keep the page on the server's list so the two never drift apart.
+      if (body.codes && wl.cfg) {
+        const names = Object.fromEntries(wl.list.map((w) => [w.code, w.name]));
+        wl.list = wl.cfg.codes.map((code) => ({ code, name: names[code] || "" }));
+        localStorage.setItem(WL_KEY, JSON.stringify(wl.list));
+        renderWatchlist();
+        renderWlScan();
+      }
+      throw new Error(typeof data.detail === "string" ? data.detail : "保存自选失败");
+    }
     wl.cfg = data;
     renderWlSchedule();
     return true;
@@ -1865,7 +1877,9 @@ async function syncWatchlist() {
     wl.cfg = cfg;
     wl.synced = true;
     if (!cfg.codes.length && wl.list.length) {
-      await putWatchlist({ codes: wl.list.map((w) => w.code) });
+      wl.list = wl.list.filter((w) => wlCodeOk(w.code));
+      localStorage.setItem(WL_KEY, JSON.stringify(wl.list));
+      if (wl.list.length) await putWatchlist({ codes: wl.list.map((w) => w.code) });
     } else if (cfg.codes.length) {
       const names = {};
       wl.list.forEach((w) => (names[w.code] = w.name));
@@ -1923,7 +1937,7 @@ function renderWlSchedule() {
   if (!cfg) return box.classList.add("hidden");
   box.classList.remove("hidden");
   $("wl-sched-on").checked = !!cfg.schedule_enabled;
-  if (document.activeElement !== $("wl-sched-time")) $("wl-sched-time").value = cfg.schedule_time || "15:20";
+  if (document.activeElement !== $("wl-sched-time")) $("wl-sched-time").value = cfg.schedule_time || "15:30";
   const st = cfg.scheduler || {};
   const bits = [];
   if (st.is_running) bits.push("后台扫描中…");
@@ -2169,7 +2183,7 @@ function renderWlScan() {
 }
 
 function addToWatchlist(code, name = "") {
-  if (!/^\d{6}$/.test(code)) return false;
+  if (!wlCodeOk(code)) return false;
   if (wl.list.find((w) => w.code === code)) return true;
   if (wl.list.length >= WL_MAX) {
     showError(`自选最多 ${WL_MAX} 只`);
@@ -2186,8 +2200,8 @@ function setupWatchlistScan() {
     e.preventDefault();
     const raw = $("wl-add-code").value.trim();
     const codes = raw.split(/[\s,，;；]+/).filter(Boolean);
-    const bad = codes.filter((c) => !/^\d{6}$/.test(c));
-    if (!codes.length || bad.length) return showError(`请输入 6 位代码${bad.length ? `（无效：${bad.slice(0, 3).join("、")}）` : ""}`);
+    const bad = codes.filter((c) => !wlCodeOk(c));
+    if (!codes.length || bad.length) return showError(`请输入沪深北 A 股或场内 ETF 代码${bad.length ? `（无效：${bad.slice(0, 3).join("、")}）` : ""}`);
     clearError();
     codes.forEach((c) => addToWatchlist(c));
     $("wl-add-code").value = "";
